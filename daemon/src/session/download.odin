@@ -38,6 +38,7 @@ collect_swarm :: proc(
 	client: Client,
 	magnet: metainfo.Magnet,
 	allocator := context.allocator,
+	event: tracker.Event = .Started,
 ) -> (
 	peers: [dynamic]tracker.Peer_Addr,
 	err: Error,
@@ -45,7 +46,7 @@ collect_swarm :: proc(
 	peers = make([dynamic]tracker.Peer_Addr, 0, 64, allocator)
 
 	// Trackers first — usually returns something within a few seconds.
-	req := announce_request(client, magnet)
+	req := announce_request(client, magnet, event)
 	tracker_peers := 0
 	for url in magnet.trackers {
 		if len(peers) >= MAX_ANNOUNCE_PEERS {
@@ -104,27 +105,43 @@ collect_swarm :: proc(
 	return peers, {}
 }
 
+@(private)
+remember_pex_peer :: proc(peers: ^[dynamic]tracker.Peer_Addr, endpoints: ^[dynamic]net.Endpoint, ep: net.Endpoint) -> bool {
+	if peers == nil || endpoints == nil {
+		return false
+	}
+	for have in endpoints {
+		if have == ep {
+			return false
+		}
+	}
+	append(endpoints, ep)
+	_ = append_unique_peer(peers, ep)
+	return true
+}
+
 ensure_metadata :: proc(
 	client: Client,
 	tor: ^Torrent_Session,
-	peers: []tracker.Peer_Addr,
+	peers: ^[dynamic]tracker.Peer_Addr,
 	allocator := context.allocator,
 	listener: net.TCP_Socket = 0,
 ) -> Error {
 	if tor.has_meta {
 		return {}
 	}
-	if len(peers) == 0 && listener == 0 {
+	peer_count := len(peers^) if peers != nil else 0
+	if peers == nil || (peer_count == 0 && listener == 0) {
 		return session_fail(.Invalid, "could not fetch torrent metadata from peers", allocator)
 	}
 
 	log.infof("metadata: fetching from up to %d peers (inbound=%v)",
-		min(len(peers), MAX_METADATA_PEERS), listener != 0)
+		min(peer_count, MAX_METADATA_PEERS), listener != 0)
 
 	local := peer.make_handshake(transmute([20]u8)tor.magnet.info_hash, client.peer_id)
 	want_hash := transmute([20]u8)tor.magnet.info_hash
 
-	endpoints := make([dynamic]net.Endpoint, 0, max(len(peers), 1), allocator)
+	endpoints := make([dynamic]net.Endpoint, 0, max(peer_count, 1), allocator)
 	defer delete(endpoints)
 	for p in peers {
 		append(&endpoints, p.endpoint)
@@ -193,15 +210,7 @@ ensure_metadata :: proc(
 				}
 				pex_n := 0
 				for ep in ps.pex {
-					exists := false
-					for have in endpoints {
-						if have == ep {
-							exists = true
-							break
-						}
-					}
-					if !exists {
-						append(&endpoints, ep)
+					if remember_pex_peer(peers, &endpoints, ep) {
 						pex_n += 1
 					}
 				}
@@ -248,15 +257,7 @@ ensure_metadata :: proc(
 			ep_s, client_name, msize, len(pex))
 		pex_n := 0
 		for ep2 in pex {
-			exists := false
-			for have in endpoints {
-				if have == ep2 {
-					exists = true
-					break
-				}
-			}
-			if !exists {
-				append(&endpoints, ep2)
+			if remember_pex_peer(peers, &endpoints, ep2) {
 				pex_n += 1
 			}
 		}
@@ -315,7 +316,7 @@ download :: proc(
 		return {}, session_fail(.Invalid, "no peers from trackers or DHT", allocator)
 	}
 
-	if merr := ensure_metadata(client^, tor, peers[:], allocator); merr.kind != .None {
+	if merr := ensure_metadata(client^, tor, &peers, allocator); merr.kind != .None {
 		return {}, merr
 	}
 
@@ -346,6 +347,8 @@ download :: proc(
 		progress_user,
 		nil,
 		nil,
+		nil,
+		0,
 		nil,
 		allocator,
 	)

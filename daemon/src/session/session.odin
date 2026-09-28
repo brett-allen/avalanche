@@ -137,7 +137,7 @@ add_magnet :: proc(client: ^Client, uri: string, allocator := context.allocator)
 	return tor, {}
 }
 
-announce_request :: proc(client: Client, magnet: metainfo.Magnet) -> tracker.Announce_Request {
+announce_request :: proc(client: Client, magnet: metainfo.Magnet, event: tracker.Event = .Started) -> tracker.Announce_Request {
 	// Unknown size must NOT announce left=0 (that claims we're a seed).
 	left := magnet.exact_length
 	if left <= 0 {
@@ -148,7 +148,7 @@ announce_request :: proc(client: Client, magnet: metainfo.Magnet) -> tracker.Ann
 		peer_id    = client.peer_id,
 		port       = client.listen_port,
 		left       = left,
-		event      = .Started,
+		event      = event,
 		compact    = true,
 	}
 }

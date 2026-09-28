@@ -5,7 +5,6 @@ package peer
 
 import "core:crypto/hash"
 import "core:strings"
-import "core:net"
 import "avalanche:bencode"
 
 METADATA_PIECE_SIZE :: 16 * 1024
@@ -84,7 +83,7 @@ is_metadata_payload :: proc(payload: []byte, their_id: u8) -> bool {
 
 @(private)
 fetch_metadata :: proc(
-	sock: net.TCP_Socket,
+	stream: ^Peer_Stream,
 	ext: Extended_Handshake,
 	want_hash: [20]u8,
 	allocator := context.allocator,
@@ -104,10 +103,10 @@ fetch_metadata :: proc(
 	}
 
 	if size == 0 {
-		if rerr := send_metadata_request(sock, their_id, 0, allocator); rerr.kind != .None {
+		if rerr := send_metadata_request(stream, their_id, 0, allocator); rerr.kind != .None {
 			return nil, false, rerr
 		}
-		kind, piece, total, data, merr := wait_metadata_data(sock, their_id, allocator)
+		kind, piece, total, data, merr := wait_metadata_data(stream, their_id, allocator)
 		_ = kind
 		_ = piece
 		if merr.kind != .None {
@@ -129,14 +128,14 @@ fetch_metadata :: proc(
 			return finish_metadata(raw, want_hash, allocator)
 		}
 		for i := 1; i < metadata_piece_count(size); i += 1 {
-			if rerr := send_metadata_request(sock, their_id, i, allocator); rerr.kind != .None {
+			if rerr := send_metadata_request(stream, their_id, i, allocator); rerr.kind != .None {
 				delete(raw, allocator)
 				return nil, false, rerr
 			}
 		}
 		got := 1
 		for got < metadata_piece_count(size) {
-			k, p, _, pdata, werr := wait_metadata_data(sock, their_id, allocator)
+			k, p, _, pdata, werr := wait_metadata_data(stream, their_id, allocator)
 			_ = k
 			if werr.kind != .None {
 				delete(raw, allocator)
@@ -156,7 +155,7 @@ fetch_metadata :: proc(
 	raw = make([]byte, int(size), allocator)
 	count := metadata_piece_count(size)
 	for i in 0 ..< count {
-		if rerr := send_metadata_request(sock, their_id, i, allocator); rerr.kind != .None {
+		if rerr := send_metadata_request(stream, their_id, i, allocator); rerr.kind != .None {
 			delete(raw, allocator)
 			return nil, false, rerr
 		}
@@ -165,7 +164,7 @@ fetch_metadata :: proc(
 	received := make([]bool, count, context.temp_allocator)
 	got := 0
 	for got < count {
-		kind, piece, _, data, werr := wait_metadata_data(sock, their_id, allocator)
+		kind, piece, _, data, werr := wait_metadata_data(stream, their_id, allocator)
 		_ = kind
 		if werr.kind != .None {
 			delete(raw, allocator)
@@ -193,18 +192,18 @@ metadata_piece_count :: proc(size: i64) -> int {
 }
 
 @(private)
-send_metadata_request :: proc(sock: net.TCP_Socket, their_id: u8, piece: int, allocator := context.allocator) -> Error {
+send_metadata_request :: proc(stream: ^Peer_Stream, their_id: u8, piece: int, allocator := context.allocator) -> Error {
 	payload, err := encode_metadata_request(their_id, piece, allocator)
 	if err.kind != .None {
 		return err
 	}
 	defer delete(payload, allocator)
-	return write_message(sock, Message{id = .Extended, payload = payload}, allocator)
+	return stream_write_message(stream, Message{id = .Extended, payload = payload}, allocator)
 }
 
 @(private)
 wait_metadata_data :: proc(
-	sock: net.TCP_Socket,
+	stream: ^Peer_Stream,
 	their_id: u8,
 	allocator := context.allocator,
 ) -> (
@@ -215,7 +214,7 @@ wait_metadata_data :: proc(
 	err: Error,
 ) {
 	for _ in 0 ..< MAX_METADATA_MSGS {
-		msg, merr := read_message(sock, allocator)
+		msg, merr := stream_read_message(stream, allocator)
 		if merr.kind != .None {
 			return {}, 0, 0, nil, merr
 		}

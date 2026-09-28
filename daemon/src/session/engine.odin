@@ -11,6 +11,7 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import "avalanche:metainfo"
 import "avalanche:peer"
 import "avalanche:storage"
@@ -76,9 +77,9 @@ Torrent :: struct {
 	// Detail snapshot — refreshed from peer progress; served only on demand.
 	detail_files: []metainfo.File_Progress,
 	detail_peers: []Peer_Detail,
-	// Live peer sockets so Stop can unblock reads promptly.
+	// Live peer streams so Stop can unblock reads promptly.
 	sock_mu: sync.Mutex,
-	socks:   map[int]net.TCP_Socket,
+	streams: map[int]^peer.Peer_Stream,
 }
 
 Engine :: struct {
@@ -622,7 +623,7 @@ torrent_free :: proc(t: ^Torrent) {
 	delete(t.status.error, alloc)
 	delete(t.status.output, alloc)
 	torrent_clear_detail(t)
-	delete(t.socks)
+	delete(t.streams)
 	free(t, alloc)
 }
 
@@ -632,13 +633,11 @@ torrent_interrupt_peers :: proc(t: ^Torrent) {
 		return
 	}
 	sync.lock(&t.sock_mu)
-	for slot, sock in t.socks {
-		if sock != 0 {
-			_ = net.shutdown(sock, .Both)
-			t.socks[slot] = 0
-		}
+	for slot, stream in t.streams {
+		_ = slot
+		peer.stream_shutdown(stream)
 	}
-	clear(&t.socks)
+	clear(&t.streams)
 	sync.unlock(&t.sock_mu)
 }
 
@@ -649,19 +648,19 @@ torrent_stop_check :: proc(user: rawptr) -> bool {
 }
 
 @(private)
-torrent_on_sock :: proc(user: rawptr, slot: int, sock: net.TCP_Socket) {
+torrent_on_stream :: proc(user: rawptr, slot: int, stream: ^peer.Peer_Stream) {
 	t := cast(^Torrent)user
 	if t == nil || slot < 0 {
 		return
 	}
 	sync.lock(&t.sock_mu)
-	if t.socks == nil {
-		t.socks = make(map[int]net.TCP_Socket, t.engine.allocator)
+	if t.streams == nil {
+		t.streams = make(map[int]^peer.Peer_Stream, t.engine.allocator)
 	}
-	if sock == 0 {
-		delete_key(&t.socks, slot)
+	if stream == nil {
+		delete_key(&t.streams, slot)
 	} else {
-		t.socks[slot] = sock
+		t.streams[slot] = stream
 	}
 	sync.unlock(&t.sock_mu)
 }
@@ -745,6 +744,75 @@ torrent_progress_cb :: proc(p: peer.Progress, user: rawptr) {
 }
 
 @(private)
+Swarm_Maint :: struct {
+	t:     ^Torrent,
+	offer: ^peer.Peer_Offer,
+}
+
+SWARM_MAINT_LOW_PEER :: 60 * time.Second
+SWARM_MAINT_HEALTHY  :: 5 * time.Minute
+
+@(private)
+swarm_maintenance_worker :: proc(th: ^thread.Thread) {
+	ctx := cast(^Swarm_Maint)th.data
+	if ctx == nil || ctx.t == nil || ctx.offer == nil {
+		return
+	}
+	t := ctx.t
+	offer := ctx.offer
+	e := t.engine
+	alloc := e.allocator
+
+	// First reannounce after a short delay so the initial swarm can settle.
+	time.sleep(SWARM_MAINT_LOW_PEER)
+	for {
+		sync.lock(&offer.mu)
+		stopped := offer.stop
+		sync.unlock(&offer.mu)
+		if stopped || torrent_should_stop(t) {
+			return
+		}
+
+		sync.lock(&t.mu)
+		live := t.status.peers_live
+		done := t.status.state == .Complete || t.status.state == .Failed || t.status.state == .Stopped
+		sync.unlock(&t.mu)
+		if done {
+			return
+		}
+
+		log.infof("torrent %d: swarm maintenance (live=%d)…", int(t.id), live)
+		fresh, _ := collect_swarm(e.client, t.magnet, alloc, .None)
+		eps: [dynamic]net.Endpoint
+		eps.allocator = alloc
+		for p in fresh {
+			append(&eps, p.endpoint)
+		}
+		delete(fresh)
+		if len(eps) > 0 {
+			peer.peer_offer_add(offer, eps[:])
+			log.infof("torrent %d: offered +%d peers from reannounce/DHT", int(t.id), len(eps))
+		}
+		delete(eps)
+
+		interval := SWARM_MAINT_HEALTHY
+		if live < 4 {
+			interval = SWARM_MAINT_LOW_PEER
+		}
+		deadline := time.tick_now()
+		for time.tick_since(deadline) < interval {
+			sync.lock(&offer.mu)
+			stopped = offer.stop
+			sync.unlock(&offer.mu)
+			if stopped || torrent_should_stop(t) {
+				return
+			}
+			time.sleep(1 * time.Second)
+		}
+	}
+}
+
+@(private)
 torrent_worker :: proc(th: ^thread.Thread) {
 	t := cast(^Torrent)th.data
 	e := t.engine
@@ -806,7 +874,7 @@ torrent_worker :: proc(th: ^thread.Thread) {
 		meta     = t.meta,
 		has_meta = t.has_meta,
 	}
-	if merr := ensure_metadata(e.client, &view, peers[:], alloc, listener); merr.kind != .None {
+	if merr := ensure_metadata(e.client, &view, &peers, alloc, listener); merr.kind != .None {
 		// Clone before free — error_string may alias merr.message.
 		msg := strings.clone(error_string(merr), alloc)
 		if merr.message != "" {
@@ -865,6 +933,15 @@ torrent_worker :: proc(th: ^thread.Thread) {
 		append(&endpoints, p.endpoint)
 	}
 
+	offer := peer.peer_offer_make(alloc)
+	defer peer.peer_offer_destroy(&offer)
+
+	maint_ctx := Swarm_Maint{t = t, offer = &offer}
+	maint := thread.create(swarm_maintenance_worker)
+	maint.data = &maint_ctx
+	maint.init_context = context
+	thread.start(maint)
+
 	initial_have := t.have_bits
 	n, derr := peer.download_torrent(
 		endpoints[:],
@@ -875,10 +952,16 @@ torrent_worker :: proc(th: ^thread.Thread) {
 		torrent_progress_cb,
 		t,
 		torrent_stop_check,
-		torrent_on_sock,
+		torrent_on_stream,
 		initial_have,
+		listener,
+		&offer,
 		alloc,
 	)
+
+	peer.peer_offer_stop(&offer)
+	thread.join(maint)
+	thread.destroy(maint)
 
 	sync.lock(&t.mu)
 	t.status.pieces_done = n
