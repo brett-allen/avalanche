@@ -28,6 +28,7 @@ Peer_Stream :: struct {
 	mse:       rawptr, // MSE state when encrypted, nil for plaintext
 	remote:    net.Endpoint,
 	pushback:  [dynamic]byte, // bytes read ahead while negotiating transport
+	deadline:  time.Tick, // when set, reads fail after this instant
 	allocator: mem.Allocator,
 }
 
@@ -190,10 +191,18 @@ stream_recv_raw :: proc(s: ^Peer_Stream, data: []byte) -> (n: int, err: Error) {
 	if got := stream_drain_pushback(s, data); got > 0 {
 		return got, {}
 	}
+	if s.deadline != {} {
+		left := time.tick_diff(time.tick_now(), s.deadline)
+		if left < time.Millisecond { // a zero socket timeout would mean "wait forever"
+			return 0, peer_fail(.Timeout, "peer handshake timed out", s.allocator)
+		}
+		stream_set_timeout(s, left, left)
+	}
 	switch s.transport {
 	case .TCP:
 		got, rerr := net.recv_tcp(s.tcp, data)
-		if rerr == .Timeout {
+		// An expired Receive_Timeout is reported as .Would_Block on POSIX.
+		if rerr == .Timeout || rerr == .Would_Block {
 			return got, peer_fail(.Timeout, "peer receive timed out", s.allocator)
 		}
 		if rerr != nil {
@@ -349,7 +358,7 @@ stream_read_message :: proc(s: ^Peer_Stream, allocator := context.allocator) -> 
 	dial_stream picks the best transport the peer will accept: µTP first when
 	asked and available, TCP otherwise, then MSE on top when asked and available.
 	A failed MSE exchange leaves unusable bytes on the wire, so we redial
-	plaintext rather than trying to recover in place.
+	plaintext TCP rather than retrying µTP/MSE (Transmission-style fallback).
 */
 dial_stream :: proc(
 	endpoint: net.Endpoint,
@@ -360,29 +369,37 @@ dial_stream :: proc(
 	err: Error,
 ) {
 	timeout := opts.timeout if opts.timeout > 0 else HANDSHAKE_TIMEOUT
+	ep_s := net.endpoint_to_string(endpoint, context.temp_allocator)
 
 	s, err = dial_stream_raw(endpoint, opts.prefer_utp, timeout, allocator)
 	if err.kind != .None {
+		log.debugf("peer: dial %s failed: %s", ep_s, error_string(err))
 		return {}, err
 	}
 
 	if !opts.prefer_mse || mse_backend.wrap == nil {
+		log.infof("peer: connected %s via %s", ep_s, stream_label(&s))
 		return s, {}
 	}
 
 	state, werr := mse_backend.wrap(&s, opts.info_hash, allocator)
 	if werr.kind == .None {
 		s.mse = state
+		log.infof("peer: connected %s via %s", ep_s, stream_label(&s))
 		return s, {}
 	}
 	if werr.message != "" {
 		delete(werr.message, allocator)
 	}
-	log.debugf("peer: MSE rejected by %s, retrying plaintext", net.endpoint_to_string(endpoint, context.temp_allocator))
+	log.debugf("peer: MSE rejected by %s, retrying plaintext tcp", ep_s)
 
-	transport := s.transport
 	stream_close(&s)
-	return dial_stream_raw(endpoint, transport == .UTP, timeout, allocator)
+	s, err = dial_stream_raw(endpoint, false, timeout, allocator)
+	if err.kind != .None {
+		return {}, err
+	}
+	log.infof("peer: connected %s via %s (plaintext fallback)", ep_s, stream_label(&s))
+	return s, {}
 }
 
 @(private)
@@ -424,6 +441,10 @@ dial_stream_raw :: proc(
 	accept_stream takes one inbound peer. TCP listeners are polled first because
 	they are cheap to check; a registered µTP backend is polled for the remainder
 	of the timeout. MSE-capable peers are detected by accept_wrap.
+
+	`timeout` only covers waiting for a peer to connect. The returned stream
+	carries a deadline of HANDSHAKE_TIMEOUT for everything the peer must then
+	send; the caller clears it once the handshake is done.
 */
 accept_stream :: proc(
 	listener: net.TCP_Socket,
@@ -443,8 +464,7 @@ accept_stream :: proc(
 		client, aerr := accept_tcp_timeout(listener, half, allocator)
 		if aerr.kind == .None {
 			s = stream_from_tcp(client, net.Endpoint{}, allocator)
-			accept_wrap_mse(&s, info_hash, prefer_mse, allocator)
-			return s, {}
+			return accept_negotiate(s, info_hash, prefer_mse, allocator)
 		}
 		if aerr.message != "" {
 			delete(aerr.message, allocator)
@@ -455,8 +475,7 @@ accept_stream :: proc(
 		impl, ep, uerr := utp_backend.accept(timeout / 2, allocator)
 		if uerr.kind == .None {
 			s = Peer_Stream{transport = .UTP, impl = impl, remote = ep, allocator = allocator}
-			accept_wrap_mse(&s, info_hash, prefer_mse, allocator)
-			return s, {}
+			return accept_negotiate(s, info_hash, prefer_mse, allocator)
 		}
 		if uerr.message != "" {
 			delete(uerr.message, allocator)
@@ -466,16 +485,25 @@ accept_stream :: proc(
 }
 
 @(private)
-accept_wrap_mse :: proc(s: ^Peer_Stream, info_hash: [20]u8, prefer_mse: bool, allocator := context.allocator) {
+accept_negotiate :: proc(
+	accepted: Peer_Stream,
+	info_hash: [20]u8,
+	prefer_mse: bool,
+	allocator := context.allocator,
+) -> (
+	s: Peer_Stream,
+	err: Error,
+) {
+	s = accepted
+	s.deadline = time.tick_add(time.tick_now(), HANDSHAKE_TIMEOUT)
+	stream_set_timeout(&s, HANDSHAKE_TIMEOUT, HANDSHAKE_TIMEOUT)
 	if !prefer_mse || mse_backend.accept_wrap == nil {
-		return
+		return s, {}
 	}
-	state, werr := mse_backend.accept_wrap(s, info_hash, allocator)
-	if werr.kind != .None {
-		if werr.message != "" {
-			delete(werr.message, allocator)
-		}
-		return
+	s.mse, err = mse_backend.accept_wrap(&s, info_hash, allocator)
+	if err.kind != .None {
+		stream_close(&s)
+		return {}, err
 	}
-	s.mse = state
+	return s, {}
 }

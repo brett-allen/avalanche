@@ -52,7 +52,9 @@ exchange_peer :: proc(
 ) {
 	stream, cerr := dial_stream(
 		endpoint,
-		Dial_Options{prefer_utp = true, prefer_mse = true, info_hash = local.info_hash, timeout = timeout},
+		// Prefer µTP with short timeout then TCP. Outbound MSE disabled until
+		// initiator can fast-fail on plaintext peers (see dial_stream).
+		Dial_Options{prefer_utp = true, prefer_mse = false, info_hash = local.info_hash, timeout = timeout},
 		allocator,
 	)
 	if cerr.kind != .None {
@@ -220,7 +222,8 @@ read_all :: proc(sock: net.TCP_Socket, data: []byte, allocator := context.alloca
 	got := 0
 	for got < len(data) {
 		n, err := net.recv_tcp(sock, data[got:])
-		if err == .Timeout {
+		// An expired Receive_Timeout is reported as .Would_Block on POSIX.
+		if err == .Timeout || err == .Would_Block {
 			return peer_fail(.Timeout, "handshake timed out", allocator)
 		}
 		if err != nil {

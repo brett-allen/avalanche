@@ -1,23 +1,22 @@
 package tracker
 
 import "core:net"
-import "core:strings"
 import "avalanche:bencode"
 
 parse_announce_body :: proc(data: []byte, allocator := context.allocator) -> (res: Announce_Response, err: Error) {
 	root, perr := bencode.parse(data, allocator)
 	if perr.kind != .None {
-		return {}, Error{kind = .Invalid_Response, message = bencode.error_string(perr)}
+		return {}, tracker_fail(.Invalid_Response, bencode.error_string(perr), allocator)
 	}
 	defer bencode.destroy(&root, allocator)
 
 	dict, dict_ok := bencode.as_dict(root)
 	if !dict_ok {
-		return {}, Error{kind = .Invalid_Response, message = "announce response is not a dict"}
+		return {}, tracker_fail(.Invalid_Response, "announce response is not a dict", allocator)
 	}
 
 	if reason, ok := bencode.dict_string(dict, "failure reason"); ok {
-		return {}, Error{kind = .Invalid_Response, message = strings.clone(reason, allocator)}
+		return {}, tracker_fail(.Invalid_Response, reason, allocator)
 	}
 
 	res.interval, _ = bencode.dict_i64(dict, "interval")

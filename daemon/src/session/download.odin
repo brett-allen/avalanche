@@ -1,8 +1,12 @@
 package session
 
+import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:strings"
+import "core:sync"
+import "core:thread"
 import "core:time"
 import "avalanche:dht"
 import "avalanche:metainfo"
@@ -12,12 +16,17 @@ import "avalanche:tracker"
 
 MAX_ANNOUNCE_PEERS :: 200
 MAX_METADATA_PEERS :: 64
-METADATA_DIAL_TIMEOUT :: 3 * time.Second
+// Short TCP dials; µTP-first was burning ~800ms per dead peer before falling back.
+METADATA_DIAL_TIMEOUT :: 1500 * time.Millisecond
+METADATA_PARALLEL :: 8
 
 Download_Result :: struct {
 	pieces: int,
 	path:   string,
 }
+
+// Meta_Status_Proc reports dial progress while hunting for BEP 9 metadata.
+Meta_Status_Proc :: proc(tried, connected: int, user: rawptr)
 
 session_fail :: proc(kind: Error_Kind, msg: string, allocator := context.allocator) -> Error {
 	return Error{kind = kind, message = strings.clone(msg, allocator)}
@@ -39,6 +48,8 @@ collect_swarm :: proc(
 	magnet: metainfo.Magnet,
 	allocator := context.allocator,
 	event: tracker.Event = .Started,
+	on_progress: proc(msg: string, user: rawptr) = nil,
+	user: rawptr = nil,
 ) -> (
 	peers: [dynamic]tracker.Peer_Addr,
 	err: Error,
@@ -47,17 +58,24 @@ collect_swarm :: proc(
 
 	// Trackers first — usually returns something within a few seconds.
 	req := announce_request(client, magnet, event)
+	ev := tracker.event_string(event)
 	tracker_peers := 0
-	for url in magnet.trackers {
+	n_trackers := len(magnet.trackers)
+	for url, i in magnet.trackers {
 		if len(peers) >= MAX_ANNOUNCE_PEERS {
 			break
 		}
 		if !tracker.is_udp_tracker(url) && !tracker.is_http_tracker(url) {
+			log.infof("tracker: skip %s (unsupported scheme)", url)
 			continue
 		}
+		if on_progress != nil {
+			on_progress(fmt.tprintf("announce %d/%d…", i + 1, n_trackers), user)
+		}
+		log.infof("tracker: announce %s event=%s …", url, ev)
 		res, aerr := tracker.announce(url, req, allocator)
 		if aerr.kind != .None {
-			log.debugf("tracker: announce failed %s: %s", url, aerr.message)
+			log.warnf("tracker: announce failed %s event=%s: %s", url, ev, aerr.message)
 			if aerr.message != "" {
 				delete(aerr.message, allocator)
 			}
@@ -72,8 +90,11 @@ collect_swarm :: proc(
 		}
 		added := len(peers) - before
 		tracker_peers += added
-		log.infof("tracker: %s peers=%d complete=%d incomplete=%d (+%d unique)",
-			url, len(res.peers), res.complete, res.incomplete, added)
+		log.infof("tracker: announce ok %s event=%s peers=%d complete=%d incomplete=%d (+%d unique) interval=%d",
+			url, ev, len(res.peers), res.complete, res.incomplete, added, res.interval)
+		if on_progress != nil {
+			on_progress(fmt.tprintf("announce %d/%d · +%d peers", i + 1, n_trackers, added), user)
+		}
 		tracker.announce_destroy(&res)
 	}
 
@@ -81,7 +102,10 @@ collect_swarm :: proc(
 	dht_added := 0
 	if client.dht != nil && len(peers) < MAX_ANNOUNCE_PEERS {
 		info_hash := dht.Node_ID(magnet.info_hash)
-		log.info("dht: get_peers …")
+		if on_progress != nil {
+			on_progress("dht get_peers…", user)
+		}
+		log.infof("dht: get_peers …")
 		dht_peers, derr := dht.get_peers(client.dht, info_hash, allocator)
 		if derr.kind != .None {
 			log.warnf("dht: get_peers failed: %s", derr.message)
@@ -97,11 +121,12 @@ collect_swarm :: proc(
 				}
 			}
 			dht_added = len(peers) - before
-			log.infof("dht: get_peers returned %d (+%d unique)", len(dht_peers), dht_added)
+			log.infof("dht: get_peers ok returned=%d (+%d unique)", len(dht_peers), dht_added)
 			delete(dht_peers, allocator)
 		}
 	}
-	log.infof("swarm: %d peers (trackers +%d, dht +%d)", len(peers), tracker_peers, dht_added)
+	log.infof("swarm: collected %d peers (trackers +%d, dht +%d) event=%s",
+		len(peers), tracker_peers, dht_added, ev)
 	return peers, {}
 }
 
@@ -120,12 +145,138 @@ remember_pex_peer :: proc(peers: ^[dynamic]tracker.Peer_Addr, endpoints: ^[dynam
 	return true
 }
 
+@(private)
+Meta_Hunt :: struct {
+	mu:          sync.Mutex,
+	local:       peer.Handshake,
+	listen_port: u16,
+	want_hash:   [20]u8,
+	endpoints:   []net.Endpoint,
+	next:        int,
+	tried:       int,
+	connected:   int,
+	done:        bool,
+	raw:         []byte,
+	allocator:   mem.Allocator,
+	on_status:   Meta_Status_Proc,
+	user:        rawptr,
+	logger:      log.Logger,
+}
+
+@(private)
+meta_claim :: proc(h: ^Meta_Hunt) -> (ep: net.Endpoint, tried, connected: int, ok: bool) {
+	sync.lock(&h.mu)
+	if h.done || h.tried >= MAX_METADATA_PEERS || h.next >= len(h.endpoints) {
+		sync.unlock(&h.mu)
+		return {}, 0, 0, false
+	}
+	ep = h.endpoints[h.next]
+	h.next += 1
+	h.tried += 1
+	tried = h.tried
+	connected = h.connected
+	sync.unlock(&h.mu)
+	return ep, tried, connected, true
+}
+
+@(private)
+meta_note_connected :: proc(h: ^Meta_Hunt) -> (tried, connected: int) {
+	sync.lock(&h.mu)
+	h.connected += 1
+	tried = h.tried
+	connected = h.connected
+	sync.unlock(&h.mu)
+	return
+}
+
+@(private)
+meta_take_raw :: proc(h: ^Meta_Hunt, raw: []byte) -> bool {
+	sync.lock(&h.mu)
+	defer sync.unlock(&h.mu)
+	if h.done || len(raw) == 0 {
+		return false
+	}
+	h.raw = raw
+	h.done = true
+	return true
+}
+
+@(private)
+meta_worker :: proc(th: ^thread.Thread) {
+	h := cast(^Meta_Hunt)th.data
+	if h == nil {
+		return
+	}
+	if h.logger.procedure != nil {
+		context.logger = h.logger
+	}
+	alloc := h.allocator
+
+	for {
+		sync.lock(&h.mu)
+		finished := h.done
+		sync.unlock(&h.mu)
+		if finished {
+			return
+		}
+
+		ep, tried, connected, ok := meta_claim(h)
+		if !ok {
+			return
+		}
+		if h.on_status != nil {
+			h.on_status(tried, connected, h.user)
+		}
+		ep_s := net.endpoint_to_string(ep, context.temp_allocator)
+
+		// TCP-first for metadata: most ut_metadata peers speak TCP; µTP-first
+		// was spending CONNECT_TIMEOUT on peers that only answer on TCP.
+		ps, raw, pex, err := peer.connect_session_pex(
+			ep,
+			h.local,
+			h.listen_port,
+			true,
+			h.want_hash,
+			METADATA_DIAL_TIMEOUT,
+			false, // prefer_utp
+			alloc,
+		)
+		delete(pex, alloc)
+		if err.kind != .None {
+			log.debugf("metadata: dial %s failed: %s", ep_s, err.message)
+			if err.message != "" {
+				delete(err.message, alloc)
+			}
+			peer.peer_session_destroy(&ps, alloc)
+			continue
+		}
+		tried, connected = meta_note_connected(h)
+		if h.on_status != nil {
+			h.on_status(tried, connected, h.user)
+		}
+		client_name := ps.extended.client if ps.got_extended else ""
+		log.infof("metadata: connected %s via tcp client=%q bytes=%d",
+			ep_s, client_name, len(raw))
+		peer.peer_session_destroy(&ps, alloc)
+		if len(raw) == 0 {
+			continue
+		}
+		if meta_take_raw(h, raw) {
+			log.infof("metadata: got info from %s (%d bytes)", ep_s, len(raw))
+			return
+		}
+		delete(raw, alloc)
+	}
+}
+
 ensure_metadata :: proc(
 	client: Client,
 	tor: ^Torrent_Session,
 	peers: ^[dynamic]tracker.Peer_Addr,
 	allocator := context.allocator,
 	listener: net.TCP_Socket = 0,
+	on_status: Meta_Status_Proc = nil,
+	user: rawptr = nil,
 ) -> Error {
 	if tor.has_meta {
 		return {}
@@ -135,8 +286,8 @@ ensure_metadata :: proc(
 		return session_fail(.Invalid, "could not fetch torrent metadata from peers", allocator)
 	}
 
-	log.infof("metadata: fetching from up to %d peers (inbound=%v)",
-		min(peer_count, MAX_METADATA_PEERS), listener != 0)
+	log.infof("metadata: fetching from up to %d peers (%d parallel, tcp, inbound=%v)",
+		min(peer_count, MAX_METADATA_PEERS), METADATA_PARALLEL, listener != 0)
 
 	local := peer.make_handshake(transmute([20]u8)tor.magnet.info_hash, client.peer_id)
 	want_hash := transmute([20]u8)tor.magnet.info_hash
@@ -168,18 +319,58 @@ ensure_metadata :: proc(
 		net.close(listen_sock)
 	}
 
-	tried := 0
-	next := 0
-	for tried < MAX_METADATA_PEERS {
-		// Prefer outbound dials; occasionally accept inbound.
-		if listen_sock != 0 && (next >= len(endpoints) || tried % 4 == 3) {
+	hunt := Meta_Hunt{
+		local       = local,
+		listen_port = client.listen_port,
+		want_hash   = want_hash,
+		endpoints   = endpoints[:],
+		allocator   = allocator,
+		on_status   = on_status,
+		user        = user,
+		logger      = context.logger,
+	}
+
+	n_workers := min(METADATA_PARALLEL, max(1, len(endpoints)))
+	workers := make([]^thread.Thread, n_workers, allocator)
+	defer delete(workers)
+	for i in 0 ..< n_workers {
+		th := thread.create(meta_worker)
+		th.data = &hunt
+		th.init_context = context
+		workers[i] = th
+		thread.start(th)
+	}
+
+	// Main thread also probes inbound while workers dial out.
+	for {
+		sync.lock(&hunt.mu)
+		finished := hunt.done
+		tried := hunt.tried
+		exhausted := hunt.next >= len(hunt.endpoints) || tried >= MAX_METADATA_PEERS
+		sync.unlock(&hunt.mu)
+		if finished {
+			break
+		}
+
+		workers_alive := false
+		for th in workers {
+			if th != nil && !thread.is_done(th) {
+				workers_alive = true
+				break
+			}
+		}
+		if !workers_alive && exhausted {
+			break
+		}
+
+		if listen_sock != 0 {
 			ps, raw, aerr := peer.accept_session(
 				listen_sock,
 				local,
 				client.listen_port,
 				true,
 				want_hash,
-				1 * time.Second,
+				200 * time.Millisecond,
 				allocator,
 			)
 			if aerr.kind != .None {
@@ -188,109 +379,63 @@ ensure_metadata :: proc(
 				}
 				peer.peer_session_destroy(&ps, allocator)
 			} else {
-				tried += 1
+				tried, connected := meta_note_connected(&hunt)
+				if hunt.on_status != nil {
+					hunt.on_status(tried, connected, hunt.user)
+				}
 				if len(raw) > 0 {
-					info, ih, ierr := metainfo.parse_info(raw, allocator)
-					if ierr.kind == .None && ih == tor.magnet.info_hash {
-						tor.meta.info = info
-						tor.meta.info_hash = ih
-						tor.meta.info_raw = raw // take ownership
-						tor.has_meta = true
+					if meta_take_raw(&hunt, raw) {
+						log.infof("metadata: got info from inbound peer (%d bytes)", len(raw))
 						peer.peer_session_destroy(&ps, allocator)
-						log.infof("metadata: got %d bytes from inbound peer (name=%q)",
-							int(metainfo.total_length(info)), info.name)
-						return {}
+						break
 					}
 					delete(raw, allocator)
-					peer.peer_session_destroy(&ps, allocator)
-					if ierr.kind == .None {
-						metainfo.info_destroy(&info, allocator)
-					}
-					continue
 				}
-				pex_n := 0
 				for ep in ps.pex {
-					if remember_pex_peer(peers, &endpoints, ep) {
-						pex_n += 1
-					}
-				}
-				if pex_n > 0 {
-					log.debugf("metadata: inbound peer gave +%d pex", pex_n)
+					_ = append_unique_peer(peers, ep)
 				}
 				peer.peer_session_destroy(&ps, allocator)
 			}
+		} else {
+			time.sleep(50 * time.Millisecond)
 		}
-
-		if next >= len(endpoints) {
-			if listen_sock == 0 {
-				break
-			}
-			continue
-		}
-
-		ep := endpoints[next]
-		next += 1
-		tried += 1
-		ep_s := net.endpoint_to_string(ep, context.temp_allocator)
-		log.debugf("metadata: dialing %s (%d/%d)", ep_s, tried, MAX_METADATA_PEERS)
-
-		ps, raw, pex, err := peer.connect_session_pex(
-			ep,
-			local,
-			client.listen_port,
-			true,
-			want_hash,
-			METADATA_DIAL_TIMEOUT,
-			allocator,
-		)
-		if err.kind != .None {
-			log.debugf("metadata: dial %s failed: %s", ep_s, err.message)
-			if err.message != "" {
-				delete(err.message, allocator)
-			}
-			peer.peer_session_destroy(&ps, allocator)
-			continue
-		}
-		client_name := ps.extended.client if ps.got_extended else ""
-		msize := ps.extended.metadata_size if ps.got_extended else i64(0)
-		log.debugf("metadata: connected %s client=%q msize=%d pex=%d",
-			ep_s, client_name, msize, len(pex))
-		pex_n := 0
-		for ep2 in pex {
-			if remember_pex_peer(peers, &endpoints, ep2) {
-				pex_n += 1
-			}
-		}
-		if pex_n > 0 {
-			log.infof("metadata: +%d peers from ut_pex via %s", pex_n, ep_s)
-		}
-		delete(pex, allocator)
-		peer.peer_session_destroy(&ps, allocator)
-		if len(raw) == 0 {
-			continue
-		}
-		info, ih, ierr := metainfo.parse_info(raw, allocator)
-		if ierr.kind != .None {
-			delete(raw, allocator)
-			log.debugf("metadata: parse failed from %s", ep_s)
-			continue
-		}
-		if ih != tor.magnet.info_hash {
-			delete(raw, allocator)
-			metainfo.info_destroy(&info, allocator)
-			log.warnf("metadata: infohash mismatch from %s", ep_s)
-			continue
-		}
-		tor.meta.info = info
-		tor.meta.info_hash = ih
-		tor.meta.info_raw = raw // take ownership
-		tor.has_meta = true
-		log.infof("metadata: got info name=%q length=%d from %s",
-			info.name, metainfo.total_length(info), ep_s)
-		return {}
 	}
-	log.warnf("metadata: failed after contacting %d peers (queue=%d)", tried, len(endpoints))
-	return session_fail(.Invalid, "could not fetch torrent metadata from peers", allocator)
+
+	for th in workers {
+		if th != nil {
+			thread.join(th)
+			thread.destroy(th)
+		}
+	}
+
+	sync.lock(&hunt.mu)
+	raw := hunt.raw
+	ok := hunt.done && len(raw) > 0
+	tried := hunt.tried
+	sync.unlock(&hunt.mu)
+
+	if !ok {
+		log.warnf("metadata: failed after contacting %d peers (queue=%d)", tried, len(endpoints))
+		return session_fail(.Invalid, "could not fetch torrent metadata from peers", allocator)
+	}
+
+	info, ih, ierr := metainfo.parse_info(raw, allocator)
+	if ierr.kind != .None {
+		delete(raw, allocator)
+		return session_fail(.Invalid, "could not parse torrent metadata", allocator)
+	}
+	if ih != tor.magnet.info_hash {
+		delete(raw, allocator)
+		metainfo.info_destroy(&info, allocator)
+		return session_fail(.Invalid, "metadata infohash mismatch", allocator)
+	}
+	tor.meta.info = info
+	tor.meta.info_hash = ih
+	tor.meta.info_raw = raw
+	tor.has_meta = true
+	log.infof("metadata: got info name=%q length=%d",
+		info.name, metainfo.total_length(info))
+	return {}
 }
 
 download :: proc(
@@ -322,11 +467,11 @@ download :: proc(
 
 	store, serr := storage.open(root, tor.meta.info, allocator)
 	if serr.kind != .None {
-		msg := storage.error_string(serr)
+		err = session_fail(.Invalid, storage.error_string(serr), allocator)
 		if serr.message != "" {
 			delete(serr.message, allocator)
 		}
-		return {}, session_fail(.Invalid, msg, allocator)
+		return {}, err
 	}
 	defer storage.close(&store, allocator)
 

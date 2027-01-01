@@ -16,6 +16,20 @@ Event :: enum {
 	Stopped,
 }
 
+event_string :: proc(e: Event) -> string {
+	switch e {
+	case .None:
+		return "none"
+	case .Started:
+		return "started"
+	case .Completed:
+		return "completed"
+	case .Stopped:
+		return "stopped"
+	}
+	return "?"
+}
+
 Peer_Addr :: struct {
 	endpoint: net.Endpoint,
 }
@@ -54,7 +68,7 @@ announce :: proc(url: string, req: Announce_Request, allocator := context.alloca
 	if is_http_tracker(url) {
 		return announce_http(url, req, allocator)
 	}
-	return {}, Error{kind = .Request_Failed, message = "unsupported tracker scheme"}
+	return {}, tracker_fail(.Request_Failed, "unsupported tracker scheme", allocator)
 }
 
 is_udp_tracker :: proc(url: string) -> bool {

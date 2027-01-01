@@ -55,6 +55,7 @@ accept_tcp_timeout :: proc(
 }
 
 // accept_session accepts one inbound peer and optionally fetches ut_metadata.
+// `timeout` limits the wait for a connection; see accept_stream for the handshake.
 accept_session :: proc(
 	listener: net.TCP_Socket,
 	local: Handshake,
@@ -63,6 +64,9 @@ accept_session :: proc(
 	want_hash: [20]u8 = {},
 	timeout: time.Duration = HANDSHAKE_TIMEOUT,
 	allocator := context.allocator,
+	on_stream: Stream_Proc = nil,
+	user: rawptr = nil,
+	slot: int = 0,
 ) -> (
 	ps: Peer_Session,
 	metadata: []byte,
@@ -88,8 +92,6 @@ accept_session :: proc(
 			ps.stream.remote = remote
 		}
 	}
-
-	stream_set_timeout(&ps.stream, timeout, timeout)
 
 	// Inbound: read their handshake first, then send ours.
 	in_buf: [HANDSHAKE_SIZE]byte
@@ -119,6 +121,7 @@ accept_session :: proc(
 	}
 
 	ps.bitfield = bitfield_make(0, allocator)
+	ps.stream.deadline = {}
 	stream_set_timeout(&ps.stream, DOWNLOAD_TIMEOUT, DOWNLOAD_TIMEOUT)
 
 	if has_extension(local) && has_extension(ps.remote) {
@@ -128,6 +131,10 @@ accept_session :: proc(
 		}
 	}
 
+	// These reads may wait DOWNLOAD_TIMEOUT each, so Stop has to reach the stream.
+	if on_stream != nil {
+		on_stream(user, slot, &ps.stream)
+	}
 	for _ in 0 ..< MAX_SKIP_MESSAGES {
 		if want_metadata && ps.got_extended {
 			break
@@ -144,6 +151,9 @@ accept_session :: proc(
 		}
 		apply_wire_message(&ps, msg, allocator)
 		message_destroy(&msg, allocator)
+	}
+	if on_stream != nil {
+		on_stream(user, slot, nil)
 	}
 
 	if want_metadata && ps.got_extended {

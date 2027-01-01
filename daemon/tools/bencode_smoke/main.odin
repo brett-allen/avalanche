@@ -277,6 +277,7 @@ main :: proc() {
 	{
 		eng := session.engine_make()
 		defer session.engine_destroy(eng)
+		session.engine_set_download_dir(eng, "build/engine_test") // not the real downloads folder
 		id1, e1 := session.engine_add_magnet(
 			eng,
 			"magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=Engine+Test+One",

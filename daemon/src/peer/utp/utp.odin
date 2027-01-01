@@ -29,7 +29,8 @@ INCOMING_LIMIT      :: 32
 
 // CONNECT_TIMEOUT caps the SYN handshake regardless of the caller's timeout so
 // the peer layer's TCP fallback is not held up by a peer that speaks no µTP.
-CONNECT_TIMEOUT :: 3 * time.Second
+CONNECT_TIMEOUT :: 800 * time.Millisecond
+
 DEFAULT_TIMEOUT :: 30 * time.Second
 
 RTO_INITIAL     :: 1 * time.Second

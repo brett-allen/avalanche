@@ -4,11 +4,16 @@
 */
 package api
 
+import "base:runtime"
+import "core:c/libc"
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:net"
+import "core:os"
 import "core:strconv"
+import "core:strings"
+import "core:sync"
 import http "deps:http"
 import "avalanche:session"
 
@@ -24,6 +29,33 @@ Server_Config :: struct {
 g_engine: ^session.Engine
 @(private)
 g_output: string
+@(private)
+g_http: ^http.Server
+@(private)
+g_shutting_down: bool // written only from signal handler / main shutdown path
+
+// SIGINT/SIGTERM must stay async-signal-safe: no locks, no logging, no engine work.
+// Taking engine mutexes here deadlocks when the signal lands on a handler thread
+// that already holds them (Electron polls /api/torrents). Second signal force-exits.
+@(private)
+install_shutdown_signals :: proc(s: ^http.Server) {
+	g_http = s
+	sync.atomic_store(&g_shutting_down, false)
+
+	handler :: proc "cdecl" (_: i32) {
+		context = runtime.default_context()
+		if sync.atomic_load(&g_shutting_down) {
+			os.exit(130)
+		}
+		sync.atomic_store(&g_shutting_down, true)
+		if g_http != nil {
+			http.server_shutdown(g_http)
+		}
+	}
+
+	libc.signal(libc.SIGINT, handler)
+	libc.signal(libc.SIGTERM, handler)
+}
 
 Torrent_JSON :: struct {
 	id:           u64    `json:"id"`,
@@ -41,6 +73,7 @@ Torrent_JSON :: struct {
 	peers_failed: int    `json:"peers_failed"`,
 	peers_active: int    `json:"peers_active"`,
 	error:        string `json:"error,omitempty"`,
+	activity:     string `json:"activity,omitempty"`,
 	output:       string `json:"output"`,
 }
 
@@ -53,6 +86,7 @@ File_JSON :: struct {
 Peer_JSON :: struct {
 	endpoint:  string `json:"endpoint"`,
 	client:    string `json:"client"`,
+	transport: string `json:"transport"`, // "tcp" | "utp" | "tcp/E" | "utp/E"
 	down_rate: i64    `json:"down_rate"`,
 }
 
@@ -99,6 +133,7 @@ status_to_json :: proc(st: session.Torrent_Status) -> Torrent_JSON {
 		peers_failed = st.peers_failed,
 		peers_active = st.peers_active,
 		error        = st.error,
+		activity     = st.activity,
 		output       = st.output,
 	}
 }
@@ -110,7 +145,12 @@ detail_to_json :: proc(d: session.Torrent_Detail) -> Detail_JSON {
 	}
 	peers := make([]Peer_JSON, len(d.peers))
 	for p, i in d.peers {
-		peers[i] = Peer_JSON{endpoint = p.endpoint, client = p.client, down_rate = p.down_rate}
+		peers[i] = Peer_JSON{
+			endpoint  = p.endpoint,
+			client    = p.client,
+			transport = p.transport,
+			down_rate = p.down_rate,
+		}
 	}
 	return Detail_JSON{
 		id        = u64(d.id),
@@ -133,7 +173,7 @@ listen_and_serve :: proc(eng: ^session.Engine, cfg: Server_Config) -> net.Networ
 	}
 
 	s: http.Server
-	http.server_shutdown_on_interrupt(&s)
+	install_shutdown_signals(&s)
 
 	router: http.Router
 	http.router_init(&router)
@@ -148,13 +188,65 @@ listen_and_serve :: proc(eng: ^session.Engine, cfg: Server_Config) -> net.Networ
 	http.route_delete(&router, "/api/torrents/(%d+)", http.handler(handle_remove))
 	http.route_all(&router, "(.*)", http.handler(handle_not_found))
 
-	handler := http.router_handler(&router)
+	routes := http.router_handler(&router)
+	handler := http.middleware_proc(&routes, guard_request)
 	host: net.Address = cfg.host if cfg.host != nil else net.IP4_Loopback
 	port := cfg.port if cfg.port != 0 else DEFAULT_API_PORT
 	endpoint := net.Endpoint{address = host, port = int(port)}
 
 	log.infof("avalanche api listening on http://%s", net.endpoint_to_string(endpoint, context.temp_allocator))
-	return http.listen_and_serve(&s, handler, endpoint)
+	// Single-threaded event loop: multi-threaded nbio shutdown races with SIGINT
+	// (wake_up from a signal handler often leaves sibling threads parked in kevent).
+	opts := http.Default_Server_Opts
+	opts.thread_count = 1
+	err := http.listen_and_serve(&s, handler, endpoint, opts)
+
+	// Torrents are stopped here (not in the signal handler) so mutexes are safe.
+	if sync.atomic_load(&g_shutting_down) {
+		log.info("shutdown: API stopped — draining torrents…")
+	}
+	if g_engine != nil {
+		session.engine_stop_all(g_engine)
+	}
+	return err
+}
+
+/*
+	guard_request keeps web pages the user happens to visit from driving the
+	daemon. Browsers put Origin on every cross-site POST or DELETE, and a page that
+	points its own domain at this machine still sends that domain as Host.
+*/
+@(private)
+guard_request :: proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+	host, _ := http.headers_get(req.headers, "host")
+	if !host_is_local_name_or_ip(host) {
+		http.respond_json(res, Error_Body{error = "host not allowed"}, .Forbidden)
+		return
+	}
+	if origin, has_origin := http.headers_get(req.headers, "origin"); has_origin {
+		if !strings.equal_fold(strings.trim_prefix(origin, "http://"), host) {
+			http.respond_json(res, Error_Body{error = "origin not allowed"}, .Forbidden)
+			return
+		}
+	}
+	next := h.next.?
+	next.handle(next, req, res)
+}
+
+@(private)
+host_is_local_name_or_ip :: proc(host_and_port: string) -> bool {
+	host, _, ok := net.split_port(host_and_port)
+	if !ok {
+		return false
+	}
+	return strings.equal_fold(host, "localhost") || net.parse_address(host) != nil
+}
+
+@(private)
+content_type_is_json :: proc(req: ^http.Request) -> bool {
+	value, _ := http.headers_get(req.headers, "content-type")
+	mime, _, _ := strings.partition(value, ";")
+	return strings.equal_fold(strings.trim_space(mime), "application/json")
 }
 
 @(private)
@@ -214,6 +306,10 @@ handle_details :: proc(req: ^http.Request, res: ^http.Response) {
 
 @(private)
 handle_add :: proc(req: ^http.Request, res: ^http.Response) {
+	if !content_type_is_json(req) {
+		http.respond_json(res, Error_Body{error = "content type must be application/json"}, .Unsupported_Media_Type)
+		return
+	}
 	http.body(req, user_data = res, cb = proc(user: rawptr, body: http.Body, err: http.Body_Error) {
 		res := cast(^http.Response)user
 		if err != nil {
@@ -237,11 +333,10 @@ handle_add :: proc(req: ^http.Request, res: ^http.Response) {
 			return
 		}
 		if serr.kind != .None {
-			msg := session.error_string(serr)
+			http.respond_json(res, Error_Body{error = session.error_string(serr)}, .Bad_Request)
 			if serr.message != "" {
 				delete(serr.message)
 			}
-			http.respond_json(res, Error_Body{error = msg}, .Bad_Request)
 			return
 		}
 		http.respond_json(res, Add_Response{id = u64(id)}, .Created)
@@ -279,7 +374,8 @@ handle_remove :: proc(req: ^http.Request, res: ^http.Response) {
 	}
 	session.status_destroy(&st)
 	session.engine_stop(g_engine, id)
-	session.engine_remove(g_engine, id)
+	// Join off the HTTP thread — swarm dials can exceed the UI's request timeout.
+	session.engine_remove_async(g_engine, id)
 	http.respond_json(res, Status_Body{status = "removed"})
 }
 

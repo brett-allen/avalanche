@@ -54,3 +54,5 @@ Session state is saved under `{download_dir}/.avalanche/` (magnet, info bencode,
 | `POST` | `/api/torrents` | `{"magnet":"..."}` or `{"path":"file.torrent"}` |
 | `POST` | `/api/torrents/:id/stop` | |
 | `DELETE` | `/api/torrents/:id` | |
+
+Adding a torrent needs `Content-Type: application/json`. So that web pages can't drive the daemon, requests are refused (403) when `Origin` is another site, or when `Host` is a name other than `localhost`; IP addresses are fine.

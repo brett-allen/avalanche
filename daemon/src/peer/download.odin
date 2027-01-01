@@ -3,6 +3,7 @@
 */
 package peer
 
+import "core:log"
 import "core:math/rand"
 import "core:mem"
 import "core:net"
@@ -28,9 +29,10 @@ Progress_Event :: enum {
 // Peer_Offer is filled by session maintenance (tracker reannounce / DHT) and
 // drained by a running swarm into its dial queue.
 Peer_Offer :: struct {
-	mu:   sync.Mutex,
-	eps:  [dynamic]net.Endpoint,
-	stop: bool,
+	mu:      sync.Mutex,
+	stopped: sync.Cond, // signalled when stop is set
+	eps:     [dynamic]net.Endpoint,
+	stop:    bool,
 }
 
 peer_offer_make :: proc(allocator := context.allocator) -> Peer_Offer {
@@ -77,7 +79,24 @@ peer_offer_stop :: proc(o: ^Peer_Offer) {
 	}
 	sync.lock(&o.mu)
 	o.stop = true
+	sync.cond_broadcast(&o.stopped)
 	sync.unlock(&o.mu)
+}
+
+// peer_offer_wait_stop sleeps for up to `duration`, returning true as soon as
+// the offer is stopped.
+peer_offer_wait_stop :: proc(o: ^Peer_Offer, duration: time.Duration) -> bool {
+	start := time.tick_now()
+	sync.lock(&o.mu)
+	defer sync.unlock(&o.mu)
+	for !o.stop {
+		left := duration - time.tick_since(start)
+		if left <= 0 {
+			return false
+		}
+		sync.cond_wait_with_timeout(&o.stopped, &o.mu, left)
+	}
+	return true
 }
 
 @(private)
@@ -197,6 +216,7 @@ connect_session :: proc(
 	want_metadata: bool = false,
 	want_hash: [20]u8 = {},
 	timeout: time.Duration = HANDSHAKE_TIMEOUT,
+	prefer_utp := true,
 	allocator := context.allocator,
 ) -> (
 	ps: Peer_Session,
@@ -205,7 +225,9 @@ connect_session :: proc(
 ) {
 	stream, cerr := dial_stream(
 		endpoint,
-		Dial_Options{prefer_utp = true, prefer_mse = true, info_hash = local.info_hash, timeout = timeout},
+		// MSE-outbound is off for now: initiator cannot fast-detect plaintext
+		// peers, so prefer_mse was closing good TCP sockets and redialing slowly.
+		Dial_Options{prefer_utp = prefer_utp, prefer_mse = false, info_hash = local.info_hash, timeout = timeout},
 		allocator,
 	)
 	if cerr.kind != .None {
@@ -312,6 +334,7 @@ connect_session_pex :: proc(
 	want_metadata: bool = false,
 	want_hash: [20]u8 = {},
 	timeout: time.Duration = HANDSHAKE_TIMEOUT,
+	prefer_utp := true,
 	allocator := context.allocator,
 ) -> (
 	ps: Peer_Session,
@@ -319,7 +342,17 @@ connect_session_pex :: proc(
 	pex: []net.Endpoint,
 	err: Error,
 ) {
-	ps, metadata, err = connect_session(endpoint, local, 0, listen_port, want_metadata, want_hash, timeout, allocator)
+	ps, metadata, err = connect_session(
+		endpoint,
+		local,
+		0,
+		listen_port,
+		want_metadata,
+		want_hash,
+		timeout,
+		prefer_utp,
+		allocator,
+	)
 	if err.kind != .None {
 		return ps, metadata, nil, err
 	}
@@ -919,6 +952,7 @@ swarm_worker :: proc(t: ^thread.Thread) {
 			break
 		}
 		swarm_emit(s, .Peer_Try, label, "")
+		log.infof("swarm: dial %s …", label)
 
 		ps, _, cerr := connect_session(
 			ep,
@@ -928,12 +962,14 @@ swarm_worker :: proc(t: ^thread.Thread) {
 			false,
 			s.local.info_hash,
 			HANDSHAKE_TIMEOUT,
+			true,
 			allocator,
 		)
 		if cerr.kind != .None {
 			sync.lock(&s.mu)
 			s.peers_failed += 1
 			sync.unlock(&s.mu)
+			log.infof("swarm: fail %s: %s", label, error_string(cerr))
 			if cerr.message != "" {
 				delete(cerr.message, allocator)
 			}
@@ -947,12 +983,14 @@ swarm_worker :: proc(t: ^thread.Thread) {
 		}
 
 		client_name := ps.extended.client if ps.got_extended else ""
+		via := stream_label(&ps.stream)
 		sync.lock(&s.mu)
 		s.peers_live += 1
 		sync.unlock(&s.mu)
 		swarm_avail_add(s, ps.bitfield)
-		swarm_set_active(s, slot, label, client_name, stream_label(&ps.stream), true)
+		swarm_set_active(s, slot, label, client_name, via, true)
 		swarm_bind_stream(s, slot, &ps.stream)
+		log.infof("swarm: live %s via %s client=%q", label, via, client_name)
 		swarm_emit(s, .Peer_Live, label, client_name)
 
 		_, _ = leech_from_peer(s, &ps, label, slot, allocator)
@@ -991,6 +1029,9 @@ swarm_accept_loop :: proc(s: ^Swarm, slot: int, allocator := context.allocator) 
 			{},
 			1 * time.Second,
 			allocator,
+			s.on_stream,
+			s.progress_user,
+			slot,
 		)
 		if aerr.kind != .None {
 			if aerr.message != "" {
@@ -1019,13 +1060,15 @@ swarm_accept_loop :: proc(s: ^Swarm, slot: int, allocator := context.allocator) 
 		}
 
 		client_name := ps.extended.client if ps.got_extended else ""
+		via := stream_label(&ps.stream)
 		sync.lock(&s.mu)
 		s.peers_tried += 1
 		s.peers_live += 1
 		sync.unlock(&s.mu)
 		swarm_avail_add(s, ps.bitfield)
-		swarm_set_active(s, slot, label, client_name, stream_label(&ps.stream), true)
+		swarm_set_active(s, slot, label, client_name, via, true)
 		swarm_bind_stream(s, slot, &ps.stream)
+		log.infof("swarm: live %s via %s client=%q (inbound)", label, via, client_name)
 		swarm_emit(s, .Peer_Live, label, client_name)
 
 		_, _ = leech_from_peer(s, &ps, label, slot, allocator)

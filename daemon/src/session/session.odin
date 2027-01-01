@@ -18,6 +18,7 @@ Error_Kind :: enum {
 	Invalid,
 }
 
+// A non-empty message is always heap-allocated and owned by the caller.
 Error :: struct {
 	kind:    Error_Kind,
 	message: string,
@@ -105,7 +106,7 @@ add_magnet :: proc(client: ^Client, uri: string, allocator := context.allocator)
 	_ = client
 	magnet, merr := metainfo.parse_magnet(uri, allocator)
 	if merr.kind != .None {
-		return {}, Error{kind = .Invalid, message = metainfo.error_string(merr)}
+		return {}, session_fail(.Invalid, metainfo.error_string(merr), allocator)
 	}
 	tor.magnet = magnet
 
