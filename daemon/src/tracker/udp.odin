@@ -99,7 +99,7 @@ parse_udp_tracker_host :: proc(url: string) -> (hostport: string, ok: bool) {
 
 parse_udp_connect_response :: proc(data: []byte, txid: u32, allocator := context.allocator) -> (connection_id: i64, err: Error) {
 	if len(data) < 16 {
-		return 0, udp_fail(.Invalid_Response, "short UDP connect response", allocator)
+		return 0, tracker_fail(.Invalid_Response, "short UDP connect response", allocator)
 	}
 	action, _ := endian.get_u32(data[0:], .Big)
 	got_txid, _ := endian.get_u32(data[4:], .Big)
@@ -107,7 +107,7 @@ parse_udp_connect_response :: proc(data: []byte, txid: u32, allocator := context
 		return 0, udp_error_response(data, txid, allocator)
 	}
 	if action != u32(UDP_Action.Connect) || got_txid != txid {
-		return 0, udp_fail(.Invalid_Response, "UDP connect transaction mismatch", allocator)
+		return 0, tracker_fail(.Invalid_Response, "UDP connect transaction mismatch", allocator)
 	}
 	cid, _ := endian.get_i64(data[8:], .Big)
 	return cid, {}
@@ -115,7 +115,7 @@ parse_udp_connect_response :: proc(data: []byte, txid: u32, allocator := context
 
 parse_udp_announce_response :: proc(data: []byte, txid: u32, allocator := context.allocator) -> (res: Announce_Response, err: Error) {
 	if len(data) < 20 {
-		return {}, udp_fail(.Invalid_Response, "short UDP announce response", allocator)
+		return {}, tracker_fail(.Invalid_Response, "short UDP announce response", allocator)
 	}
 	action, _ := endian.get_u32(data[0:], .Big)
 	got_txid, _ := endian.get_u32(data[4:], .Big)
@@ -123,7 +123,7 @@ parse_udp_announce_response :: proc(data: []byte, txid: u32, allocator := contex
 		return {}, udp_error_response(data, txid, allocator)
 	}
 	if action != u32(UDP_Action.Announce) || got_txid != txid {
-		return {}, udp_fail(.Invalid_Response, "UDP announce transaction mismatch", allocator)
+		return {}, tracker_fail(.Invalid_Response, "UDP announce transaction mismatch", allocator)
 	}
 
 	interval, _ := endian.get_u32(data[8:], .Big)
@@ -224,11 +224,12 @@ udp_recv_matching :: proc(
 ) {
 	for {
 		got, src, recv_err := net.recv_udp(socket, buf[:])
-		if recv_err == .Timeout {
-			return 0, buf, udp_fail(.Request_Failed, "UDP tracker timed out", allocator)
+		// An expired Receive_Timeout is reported as .Would_Block on POSIX.
+		if recv_err == .Timeout || recv_err == .Would_Block {
+			return 0, buf, tracker_fail(.Request_Failed, "UDP tracker timed out", allocator)
 		}
 		if recv_err != nil {
-			return 0, buf, udp_fail(.Request_Failed, "UDP tracker receive failed", allocator)
+			return 0, buf, tracker_fail(.Request_Failed, "UDP tracker receive failed", allocator)
 		}
 		if !udp_same_endpoint(src, remote) || got < 8 {
 			continue
@@ -270,19 +271,14 @@ udp_error_response :: proc(data: []byte, txid: u32, allocator := context.allocat
 	if len(data) >= 8 {
 		got_txid, _ := endian.get_u32(data[4:], .Big)
 		if got_txid != txid {
-			return udp_fail(.Invalid_Response, "UDP error transaction mismatch", allocator)
+			return tracker_fail(.Invalid_Response, "UDP error transaction mismatch", allocator)
 		}
 	}
 	msg := "UDP tracker error"
 	if len(data) > 8 {
 		msg = string(data[8:])
 	}
-	return udp_fail(.Invalid_Response, msg, allocator)
-}
-
-@(private)
-udp_fail :: proc(kind: Error_Kind, msg: string, allocator := context.allocator) -> Error {
-	return Error{kind = kind, message = strings.clone(msg, allocator)}
+	return tracker_fail(.Invalid_Response, msg, allocator)
 }
 
 @(private)

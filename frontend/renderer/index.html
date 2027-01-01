@@ -83,6 +83,14 @@
         </aside>
       </div>
 
+      <section class="activity" aria-label="Daemon activity">
+        <div class="activity-head">
+          <h2>Activity</h2>
+          <button type="button" class="ghost" id="btn-activity-clear">Clear</button>
+        </div>
+        <pre id="activity-log" class="activity-log" aria-live="polite"></pre>
+      </section>
+
       <p id="toast" class="toast hidden" role="status"></p>
     </div>
     <script src="renderer.js"></script>

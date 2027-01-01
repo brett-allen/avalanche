@@ -1,7 +1,6 @@
 package peer
 
 import "core:encoding/endian"
-import "core:net"
 
 BLOCK_SIZE      :: 16 * 1024
 MAX_PIPELINE    :: 8
@@ -109,20 +108,20 @@ decode_piece :: proc(payload: []byte) -> (index, begin: u32, block: []byte, ok: 
 	return index, begin, block, true
 }
 
-write_id :: proc(sock: net.TCP_Socket, id: Message_Id, allocator := context.allocator) -> Error {
-	return write_message(sock, Message{id = id}, allocator)
+write_id :: proc(s: ^Peer_Stream, id: Message_Id, allocator := context.allocator) -> Error {
+	return stream_write_message(s, Message{id = id}, allocator)
 }
 
-write_request :: proc(sock: net.TCP_Socket, index, begin, length: u32, allocator := context.allocator) -> Error {
+write_request :: proc(s: ^Peer_Stream, index, begin, length: u32, allocator := context.allocator) -> Error {
 	payload: [12]byte
 	endian.put_u32(payload[0:], .Big, index)
 	endian.put_u32(payload[4:], .Big, begin)
 	endian.put_u32(payload[8:], .Big, length)
-	return write_message(sock, Message{id = .Request, payload = payload[:]}, allocator)
+	return stream_write_message(s, Message{id = .Request, payload = payload[:]}, allocator)
 }
 
-write_have :: proc(sock: net.TCP_Socket, index: u32, allocator := context.allocator) -> Error {
+write_have :: proc(s: ^Peer_Stream, index: u32, allocator := context.allocator) -> Error {
 	payload: [4]byte
 	endian.put_u32(payload[:], .Big, index)
-	return write_message(sock, Message{id = .Have, payload = payload[:]}, allocator)
+	return stream_write_message(s, Message{id = .Have, payload = payload[:]}, allocator)
 }

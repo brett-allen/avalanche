@@ -208,6 +208,10 @@ _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
 
 		err := nbio.tick()
 		if err != nil {
+			// EINTR (and similar) is expected when a signal starts shutdown.
+			if atomic_load(&s.closing) {
+				continue
+			}
 			log.errorf("non-blocking io tick error: %v", err)
 			break
 		}
@@ -238,9 +242,23 @@ SHUTDOWN_INTERVAL :: time.Millisecond * 100
 // 5. Signal 'server_start' it can return.
 server_shutdown :: proc(s: ^Server) {
 	atomic_store(&s.closing, true)
-	for t in s.threads {
-		nbio.wake_up(t.event_loop)
+	if s.tcp_sock != 0 {
+		// Unblock accept/kevent even if wake_up is skipped (same-thread signal).
+		net.shutdown(s.tcp_sock, .Both)
 	}
+	for t in s.threads {
+		if t.event_loop != nil {
+			nbio.wake_up(t.event_loop)
+		}
+	}
+}
+
+// Closing a socket drops its pending read without completing it, and nbio.run
+// below waits for every operation. Ending the receive side completes the read.
+@(private)
+shutdown_connection :: proc(c: ^Connection) {
+	connection_close(c)
+	net.shutdown(c.socket, .Receive)
 }
 
 _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
@@ -248,27 +266,22 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 
 	td.state = .Closing
 	defer delete(td.conns)
-	// defer {
-	// 	blocks: int
-	// 	for _, &bucket in td.free_temp_blocks {
-	// 		for block in queue.pop_front_safe(&bucket) {
-	// 			blocks += 1
-	// 			free(block)
-	// 		}
-	// 		queue.destroy(&bucket)
-	// 	}
-	// 	delete(td.free_temp_blocks)
-	// 	log.infof("had %i temp blocks to spare", blocks)
-	// }
 
+	deadline := time.tick_now()
+	force_after := 2 * time.Second
 	for {
 		for sock, conn in td.conns {
 			#partial switch conn.state {
 			case .Active:
-				log.infof("shutdown: connection %i still active", sock)
+				if time.tick_since(deadline) >= force_after {
+					log.infof("shutdown: force-closing active connection %i", sock)
+					shutdown_connection(conn)
+				} else {
+					log.infof("shutdown: connection %i still active", sock)
+				}
 			case .New, .Idle, .Pending:
 				log.infof("shutdown: closing connection %i", sock)
-				connection_close(conn)
+				shutdown_connection(conn)
 			case .Closing:
 				log.debugf("shutdown: connection %i is closing", sock)
 			case .Closed:
@@ -280,8 +293,13 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 			break
 		}
 
-		err := nbio.tick()
-		fmt.assertf(err == nil, "IO tick error during shutdown: %v")
+		// Wake up regularly: the force-close above depends on time passing, not on IO.
+		err := nbio.tick(SHUTDOWN_INTERVAL)
+		// EINTR / wakeups are normal once a signal has started shutdown; do not
+		// assert (that used to SIGTRAP the process on Ctrl+C).
+		if err != nil {
+			log.debugf("shutdown: io tick: %v", err)
+		}
 	}
 
 	td.state = .Cleaning
@@ -301,26 +319,31 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 on_interrupt_server: ^Server
 @(private)
 on_interrupt_context: runtime.Context
+@(private)
+on_interrupt_armed: Atomic(bool)
 
-// Registers a signal handler to shutdown the server gracefully on interrupt signal.
-// Can only be called once in the lifetime of the program because of a hacky interaction with libc.
+// Registers SIGINT + SIGTERM handlers for a graceful shut down.
+// Second signal force-exits (the old td.state check was thread-local and often
+// never saw .Closing, so repeat Ctrl+C appeared to do nothing).
 server_shutdown_on_interrupt :: proc(s: ^Server) {
 	on_interrupt_server = s
 	on_interrupt_context = context
+	atomic_store(&on_interrupt_armed, false)
 
-	libc.signal(
-		libc.SIGINT,
-		proc "cdecl" (_: i32) {
-			context = on_interrupt_context
-
-			// Force close on second signal.
-			if td.state == .Closing {
-				os.exit(1)
-			}
-
+	handler :: proc "cdecl" (_: i32) {
+		context = on_interrupt_context
+		if atomic_load(&on_interrupt_armed) {
+			os.exit(1)
+		}
+		atomic_store(&on_interrupt_armed, true)
+		log.info("shutdown: signal received, closing…")
+		if on_interrupt_server != nil {
 			server_shutdown(on_interrupt_server)
-		},
-	)
+		}
+	}
+
+	libc.signal(libc.SIGINT, handler)
+	libc.signal(libc.SIGTERM, handler)
 }
 
 // Taken from Go's implementation,
@@ -415,16 +438,26 @@ connection_close :: proc(c: ^Connection, loc := #caller_location) {
 on_accept :: proc(op: ^nbio.Operation, server: ^Server) {
 	td.accept = nil
 
+	if atomic_load(&server.closing) {
+		return
+	}
+
 	if op.accept.err != nil {
 		#partial switch op.accept.err {
 		case .Insufficient_Resources:
 			log.error("Connection limit reached, trying again in a bit")
 			nbio.timeout_poly(time.Second, server, proc(_: ^nbio.Operation, server: ^Server) {
+				if atomic_load(&server.closing) {
+					return
+				}
 				td.accept = nbio.accept_poly(server.tcp_sock, server, on_accept)
 			})
 			return
 		}
 
+		if atomic_load(&server.closing) {
+			return
+		}
 		fmt.panicf("accept error: %v", op.accept.err)
 	}
 

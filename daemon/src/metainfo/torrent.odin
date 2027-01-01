@@ -161,11 +161,22 @@ piece_count :: proc(info: Info) -> int {
 	return len(info.pieces) / 20
 }
 
+// is_safe_path_part reports whether a name from a torrent can be joined under
+// the download folder without leaving it.
+@(private)
+is_safe_path_part :: proc(part: string) -> bool {
+	return part != "" && part != "." && part != ".." && !strings.contains_any(part, "/\x00")
+}
+
 @(private)
 decode_info :: proc(dict: bencode.Dict, allocator := context.allocator) -> (info: Info, err: Error) {
 	info.name, _ = clone_dict_string(dict, "name", allocator)
 	if info.name == "" {
 		info.name, _ = clone_dict_string(dict, "name.utf-8", allocator)
+	}
+	if info.name != "" && !is_safe_path_part(info.name) {
+		err = Error{kind = .Invalid, message = "torrent name is not a safe file name"}
+		return info, err
 	}
 	info.piece_length, _ = bencode.dict_i64(dict, "piece length")
 	if pieces, ok := bencode.dict_string(dict, "pieces"); ok {
@@ -192,6 +203,14 @@ decode_info :: proc(dict: bencode.Dict, allocator := context.allocator) -> (info
 			info.files[i].length, _ = bencode.dict_i64(file_dict, "length")
 			if path_val, path_ok := bencode.dict_get(file_dict, "path"); path_ok {
 				info.files[i].path = clone_string_list(path_val, allocator)
+			}
+			safe := len(info.files[i].path) > 0
+			for part in info.files[i].path {
+				safe &&= is_safe_path_part(part)
+			}
+			if !safe {
+				err = Error{kind = .Invalid, message = "torrent contains an unsafe file path"}
+				return info, err
 			}
 		}
 	}

@@ -29,7 +29,7 @@ function resolveDaemonBinary() {
   return null;
 }
 
-function apiRequest(method, apiPath, body) {
+function apiRequest(method, apiPath, body, timeoutMs = 5000) {
   const url = new URL(apiPath, DEFAULT_API_BASE);
   const payload = body == null ? null : Buffer.from(JSON.stringify(body));
   return new Promise((resolve, reject) => {
@@ -48,7 +48,7 @@ function apiRequest(method, apiPath, body) {
               }
             : {}),
         },
-        timeout: 5000,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks = [];
@@ -230,7 +230,7 @@ ipcMain.handle("api:stop", async (_e, id) =>
   apiRequest("POST", `/api/torrents/${id}/stop`)
 );
 ipcMain.handle("api:remove", async (_e, id) =>
-  apiRequest("DELETE", `/api/torrents/${id}`)
+  apiRequest("DELETE", `/api/torrents/${id}`, null, 15000)
 );
 
 ipcMain.handle("dialog:openTorrent", async () => {

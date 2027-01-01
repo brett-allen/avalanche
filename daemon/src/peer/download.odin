@@ -3,6 +3,7 @@
 */
 package peer
 
+import "core:log"
 import "core:math/rand"
 import "core:mem"
 import "core:net"
@@ -14,6 +15,9 @@ import "avalanche:metainfo"
 import "avalanche:storage"
 
 DOWNLOAD_TIMEOUT :: 30 * time.Second
+MAX_SWARM_WORKERS :: 24
+PEER_STARVE_WAIT  :: 3 * time.Second
+PEER_WAIT_SLICE   :: 250 * time.Millisecond
 
 Progress_Event :: enum {
 	Peer_Try,
@@ -22,9 +26,105 @@ Progress_Event :: enum {
 	Piece,
 }
 
+// Peer_Offer is filled by session maintenance (tracker reannounce / DHT) and
+// drained by a running swarm into its dial queue.
+Peer_Offer :: struct {
+	mu:      sync.Mutex,
+	stopped: sync.Cond, // signalled when stop is set
+	eps:     [dynamic]net.Endpoint,
+	stop:    bool,
+}
+
+peer_offer_make :: proc(allocator := context.allocator) -> Peer_Offer {
+	return Peer_Offer{eps = make([dynamic]net.Endpoint, 0, 64, allocator)}
+}
+
+peer_offer_destroy :: proc(o: ^Peer_Offer) {
+	if o == nil {
+		return
+	}
+	sync.lock(&o.mu)
+	delete(o.eps)
+	o.eps = {}
+	o.stop = true
+	sync.unlock(&o.mu)
+}
+
+peer_offer_add :: proc(o: ^Peer_Offer, eps: []net.Endpoint) {
+	if o == nil || len(eps) == 0 {
+		return
+	}
+	sync.lock(&o.mu)
+	defer sync.unlock(&o.mu)
+	if o.stop {
+		return
+	}
+	for ep in eps {
+		exists := false
+		for have in o.eps {
+			if have == ep {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			append(&o.eps, ep)
+		}
+	}
+}
+
+peer_offer_stop :: proc(o: ^Peer_Offer) {
+	if o == nil {
+		return
+	}
+	sync.lock(&o.mu)
+	o.stop = true
+	sync.cond_broadcast(&o.stopped)
+	sync.unlock(&o.mu)
+}
+
+// peer_offer_wait_stop sleeps for up to `duration`, returning true as soon as
+// the offer is stopped.
+peer_offer_wait_stop :: proc(o: ^Peer_Offer, duration: time.Duration) -> bool {
+	start := time.tick_now()
+	sync.lock(&o.mu)
+	defer sync.unlock(&o.mu)
+	for !o.stop {
+		left := duration - time.tick_since(start)
+		if left <= 0 {
+			return false
+		}
+		sync.cond_wait_with_timeout(&o.stopped, &o.mu, left)
+	}
+	return true
+}
+
+@(private)
+peer_offer_drain :: proc(o: ^Peer_Offer, dst: ^[dynamic]net.Endpoint) {
+	if o == nil || dst == nil {
+		return
+	}
+	sync.lock(&o.mu)
+	defer sync.unlock(&o.mu)
+	for ep in o.eps {
+		exists := false
+		for have in dst {
+			if have == ep {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			append(dst, ep)
+		}
+	}
+	clear(&o.eps)
+}
+
 Active_Peer :: struct {
 	endpoint:  string,
 	client:    string,
+	transport: string, // stream_label: "tcp", "utp", "tcp/E", "utp/E"
 	down_rate: i64, // bytes/sec for this peer connection
 }
 
@@ -47,10 +147,12 @@ Progress :: struct {
 
 Progress_Proc :: #type proc(p: Progress, user: rawptr)
 Stop_Proc :: #type proc(user: rawptr) -> bool
-Sock_Proc :: #type proc(user: rawptr, slot: int, sock: net.TCP_Socket)
+// Stream_Proc publishes the live stream for a slot so the owner can shut it
+// down; the stream lives on the worker stack, so nil means "gone".
+Stream_Proc :: #type proc(user: rawptr, slot: int, stream: ^Peer_Stream)
 
 Peer_Session :: struct {
-	sock:          net.TCP_Socket,
+	stream:        Peer_Stream,
 	remote:        Handshake,
 	extended:      Extended_Handshake,
 	got_extended:  bool,
@@ -58,6 +160,8 @@ Peer_Session :: struct {
 	peer_choking:  bool,
 	am_interested: bool,
 	pex:           [dynamic]net.Endpoint,
+	pex_sent:      [dynamic]net.Endpoint, // last added-set we published to this peer
+	pex_tick:      time.Tick,
 }
 
 @(private)
@@ -70,8 +174,9 @@ Swarm :: struct {
 	have:              Bitfield,
 	claimed:           Bitfield,
 	availability:      []u16, // how many connected peers advertise each piece
-	endpoints:         []net.Endpoint,
-	next_ep:           int,
+	peer_q:            [dynamic]net.Endpoint, // undialed peer pool (grows via PEX/DHT/offer)
+	listener:          net.TCP_Socket,
+	offer:             ^Peer_Offer,
 	peers_tried:       int,
 	peers_live:        int,
 	peers_failed:      int,
@@ -79,8 +184,9 @@ Swarm :: struct {
 	on_progress:       Progress_Proc,
 	progress_user:     rawptr,
 	should_stop:       Stop_Proc,
-	on_sock:           Sock_Proc,
+	on_stream:         Stream_Proc,
 	slots:             int,
+	accept_slot:       int, // >=0 when an inbound accept worker is running
 	active:            []Active_Peer,
 	active_on:         []bool,
 	active_bytes:      []i64,
@@ -94,13 +200,11 @@ peer_session_destroy :: proc(ps: ^Peer_Session, allocator := context.allocator) 
 	if ps == nil {
 		return
 	}
-	if ps.sock != 0 {
-		net.close(ps.sock)
-		ps.sock = 0
-	}
+	stream_close(&ps.stream)
 	extended_destroy(&ps.extended, allocator)
 	bitfield_destroy(&ps.bitfield, allocator)
 	delete(ps.pex)
+	delete(ps.pex_sent)
 	ps^ = {}
 }
 
@@ -112,19 +216,28 @@ connect_session :: proc(
 	want_metadata: bool = false,
 	want_hash: [20]u8 = {},
 	timeout: time.Duration = HANDSHAKE_TIMEOUT,
+	prefer_utp := true,
 	allocator := context.allocator,
 ) -> (
 	ps: Peer_Session,
 	metadata: []byte,
 	err: Error,
 ) {
-	sock, cerr := dial_tcp_timeout(endpoint, timeout, allocator)
+	stream, cerr := dial_stream(
+		endpoint,
+		// MSE-outbound is off for now: initiator cannot fast-detect plaintext
+		// peers, so prefer_mse was closing good TCP sockets and redialing slowly.
+		Dial_Options{prefer_utp = prefer_utp, prefer_mse = false, info_hash = local.info_hash, timeout = timeout},
+		allocator,
+	)
 	if cerr.kind != .None {
 		return {}, nil, cerr
 	}
-	ps.sock = sock
+	ps.stream = stream
 	ps.peer_choking = true
 	ps.pex.allocator = allocator
+	ps.pex_sent.allocator = allocator
+	ps.pex_tick = time.tick_now()
 
 	out, eerr := encode_handshake(local, allocator)
 	if eerr.kind != .None {
@@ -133,13 +246,13 @@ connect_session :: proc(
 	}
 	defer delete(out, allocator)
 
-	if werr := write_all(sock, out, allocator); werr.kind != .None {
+	if werr := stream_write_all(&ps.stream, out, allocator); werr.kind != .None {
 		peer_session_destroy(&ps, allocator)
 		return {}, nil, werr
 	}
 
 	in_buf: [HANDSHAKE_SIZE]byte
-	if rerr := read_all(sock, in_buf[:], allocator); rerr.kind != .None {
+	if rerr := stream_read_all(&ps.stream, in_buf[:], allocator); rerr.kind != .None {
 		peer_session_destroy(&ps, allocator)
 		return {}, nil, rerr
 	}
@@ -155,11 +268,10 @@ connect_session :: proc(
 	}
 
 	ps.bitfield = bitfield_make(piece_count, allocator)
-	_ = net.set_option(sock, .Receive_Timeout, DOWNLOAD_TIMEOUT)
-	_ = net.set_option(sock, .Send_Timeout, DOWNLOAD_TIMEOUT)
+	stream_set_timeout(&ps.stream, DOWNLOAD_TIMEOUT, DOWNLOAD_TIMEOUT)
 
 	if has_extension(local) && has_extension(ps.remote) {
-		if xerr := send_extended_handshake(sock, listen_port, allocator); xerr.kind != .None {
+		if xerr := send_extended_handshake(&ps.stream, listen_port, allocator); xerr.kind != .None {
 			peer_session_destroy(&ps, allocator)
 			return {}, nil, xerr
 		}
@@ -176,7 +288,7 @@ connect_session :: proc(
 		if !has_extension(ps.remote) && i > 2 {
 			break
 		}
-		msg, merr := read_message(sock, allocator)
+		msg, merr := stream_read_message(&ps.stream, allocator)
 		if merr.kind != .None {
 			if merr.kind == .Timeout {
 				if merr.message != "" {
@@ -195,7 +307,7 @@ connect_session :: proc(
 		size := ps.extended.metadata_size
 		_, has_ut := extension_id(ps.extended, UT_METADATA)
 		if has_ut && size > 0 {
-			raw, ok, merr := fetch_metadata(sock, ps.extended, want_hash, allocator)
+			raw, ok, merr := fetch_metadata(&ps.stream, ps.extended, want_hash, allocator)
 			if ok {
 				metadata = raw
 			} else if merr.kind != .None {
@@ -205,9 +317,9 @@ connect_session :: proc(
 			}
 		} else if has_ut {
 			// Peer has no metadata — harvest PEX for seeds instead of burning rejects.
-			_ = net.set_option(sock, .Receive_Timeout, 5 * time.Second)
-			harvest_pex_into(sock, &ps, allocator)
-			_ = net.set_option(sock, .Receive_Timeout, DOWNLOAD_TIMEOUT)
+			stream_set_timeout(&ps.stream, 5 * time.Second, DOWNLOAD_TIMEOUT)
+			harvest_pex_into(&ps, allocator)
+			stream_set_timeout(&ps.stream, DOWNLOAD_TIMEOUT, DOWNLOAD_TIMEOUT)
 		}
 	}
 
@@ -222,6 +334,7 @@ connect_session_pex :: proc(
 	want_metadata: bool = false,
 	want_hash: [20]u8 = {},
 	timeout: time.Duration = HANDSHAKE_TIMEOUT,
+	prefer_utp := true,
 	allocator := context.allocator,
 ) -> (
 	ps: Peer_Session,
@@ -229,14 +342,24 @@ connect_session_pex :: proc(
 	pex: []net.Endpoint,
 	err: Error,
 ) {
-	ps, metadata, err = connect_session(endpoint, local, 0, listen_port, want_metadata, want_hash, timeout, allocator)
+	ps, metadata, err = connect_session(
+		endpoint,
+		local,
+		0,
+		listen_port,
+		want_metadata,
+		want_hash,
+		timeout,
+		prefer_utp,
+		allocator,
+	)
 	if err.kind != .None {
 		return ps, metadata, nil, err
 	}
 	if len(metadata) == 0 && ps.got_extended {
-		_ = net.set_option(ps.sock, .Receive_Timeout, 4 * time.Second)
-		harvest_pex_into(ps.sock, &ps, allocator)
-		_ = net.set_option(ps.sock, .Receive_Timeout, DOWNLOAD_TIMEOUT)
+		stream_set_timeout(&ps.stream, 4 * time.Second, DOWNLOAD_TIMEOUT)
+		harvest_pex_into(&ps, allocator)
+		stream_set_timeout(&ps.stream, DOWNLOAD_TIMEOUT, DOWNLOAD_TIMEOUT)
 	}
 	if len(ps.pex) > 0 {
 		pex = make([]net.Endpoint, len(ps.pex), allocator)
@@ -246,13 +369,13 @@ connect_session_pex :: proc(
 }
 
 @(private)
-send_extended_handshake :: proc(sock: net.TCP_Socket, listen_port: u16, allocator := context.allocator) -> Error {
+send_extended_handshake :: proc(stream: ^Peer_Stream, listen_port: u16, allocator := context.allocator) -> Error {
 	payload, perr := encode_extended_handshake(listen_port, allocator)
 	if perr.kind != .None {
 		return perr
 	}
 	defer delete(payload, allocator)
-	return write_message(sock, Message{id = .Extended, payload = payload}, allocator)
+	return stream_write_message(stream, Message{id = .Extended, payload = payload}, allocator)
 }
 
 @(private)
@@ -322,9 +445,9 @@ swarm_should_stop :: proc(s: ^Swarm) -> bool {
 }
 
 @(private)
-swarm_bind_sock :: proc(s: ^Swarm, slot: int, sock: net.TCP_Socket) {
-	if s.on_sock != nil {
-		s.on_sock(s.progress_user, slot, sock)
+swarm_bind_stream :: proc(s: ^Swarm, slot: int, stream: ^Peer_Stream) {
+	if s.on_stream != nil {
+		s.on_stream(s.progress_user, slot, stream)
 	}
 }
 
@@ -339,17 +462,97 @@ swarm_complete :: proc(s: ^Swarm) -> bool {
 }
 
 @(private)
-swarm_next_endpoint :: proc(s: ^Swarm) -> (ep: net.Endpoint, label: string, ok: bool) {
+swarm_endpoint_active_locked :: proc(s: ^Swarm, ep: net.Endpoint) -> bool {
+	label := net.endpoint_to_string(ep, context.temp_allocator)
+	for i in 0 ..< s.slots {
+		if s.active_on[i] && s.active[i].endpoint == label {
+			return true
+		}
+	}
+	return false
+}
+
+// swarm_add_peers appends endpoints to the undialed pool, skipping duplicates
+// already queued or currently live on an active slot.
+swarm_add_peers :: proc(s: ^Swarm, eps: []net.Endpoint) {
+	if s == nil || len(eps) == 0 {
+		return
+	}
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
-	if swarm_complete(s) || swarm_should_stop(s) || s.next_ep >= len(s.endpoints) {
+	for ep in eps {
+		exists := false
+		for have in s.peer_q {
+			if have == ep {
+				exists = true
+				break
+			}
+		}
+		if exists || swarm_endpoint_active_locked(s, ep) {
+			continue
+		}
+		append(&s.peer_q, ep)
+	}
+}
+
+@(private)
+swarm_drain_offer :: proc(s: ^Swarm) {
+	if s == nil || s.offer == nil {
+		return
+	}
+	tmp: [dynamic]net.Endpoint
+	tmp.allocator = context.temp_allocator
+	peer_offer_drain(s.offer, &tmp)
+	if len(tmp) > 0 {
+		swarm_add_peers(s, tmp[:])
+	}
+}
+
+@(private)
+swarm_offer_stopped :: proc(s: ^Swarm) -> bool {
+	if s == nil || s.offer == nil {
+		return true
+	}
+	sync.lock(&s.offer.mu)
+	defer sync.unlock(&s.offer.mu)
+	return s.offer.stop
+}
+
+@(private)
+swarm_next_endpoint :: proc(s: ^Swarm) -> (ep: net.Endpoint, label: string, ok: bool) {
+	starved_at := time.tick_now()
+	for {
+		if swarm_complete(s) || swarm_should_stop(s) {
+			return {}, "", false
+		}
+		swarm_drain_offer(s)
+
+		sync.lock(&s.mu)
+		if len(s.peer_q) > 0 {
+			ep = s.peer_q[0]
+			ordered_remove(&s.peer_q, 0)
+			s.peers_tried += 1
+			label = net.endpoint_to_string(ep, s.allocator)
+			sync.unlock(&s.mu)
+			return ep, label, true
+		}
+		live := s.peers_live
+		has_listener := s.listener != 0
+		sync.unlock(&s.mu)
+
+		// Wait for PEX / maintenance / inbound rather than exiting immediately.
+		offer_alive := !swarm_offer_stopped(s)
+		if live > 0 || offer_alive || has_listener {
+			starved_at = time.tick_now()
+			time.sleep(PEER_WAIT_SLICE)
+			continue
+		}
+		if time.tick_since(starved_at) < PEER_STARVE_WAIT {
+			time.sleep(PEER_WAIT_SLICE)
+			continue
+		}
 		return {}, "", false
 	}
-	ep = s.endpoints[s.next_ep]
-	s.next_ep += 1
-	s.peers_tried += 1
-	label = net.endpoint_to_string(ep, s.allocator)
-	return ep, label, true
 }
 
 @(private)
@@ -517,7 +720,7 @@ swarm_unclaim_locked :: proc(s: ^Swarm, index: int) {
 }
 
 @(private)
-swarm_set_active :: proc(s: ^Swarm, slot: int, endpoint, client: string, on: bool) {
+swarm_set_active :: proc(s: ^Swarm, slot: int, endpoint, client, transport: string, on: bool) {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if slot < 0 || slot >= s.slots {
@@ -526,6 +729,7 @@ swarm_set_active :: proc(s: ^Swarm, slot: int, endpoint, client: string, on: boo
 	if s.active_on[slot] {
 		delete(s.active[slot].endpoint, s.allocator)
 		delete(s.active[slot].client, s.allocator)
+		delete(s.active[slot].transport, s.allocator)
 		s.active[slot] = {}
 		s.active_on[slot] = false
 		s.active_bytes[slot] = 0
@@ -535,8 +739,9 @@ swarm_set_active :: proc(s: ^Swarm, slot: int, endpoint, client: string, on: boo
 	}
 	if on {
 		s.active[slot] = Active_Peer{
-			endpoint = strings.clone(endpoint, s.allocator),
-			client   = strings.clone(client, s.allocator),
+			endpoint  = strings.clone(endpoint, s.allocator),
+			client    = strings.clone(client, s.allocator),
+			transport = strings.clone(transport, s.allocator),
 		}
 		s.active_on[slot] = true
 		s.active_bytes[slot] = 0
@@ -587,6 +792,7 @@ swarm_collect_active :: proc(s: ^Swarm) -> []Active_Peer {
 		out[j] = Active_Peer{
 			endpoint  = strings.clone(s.active[i].endpoint, context.temp_allocator),
 			client    = strings.clone(s.active[i].client, context.temp_allocator),
+			transport = strings.clone(s.active[i].transport, context.temp_allocator),
 			down_rate = s.active_rate[i],
 		}
 		j += 1
@@ -648,10 +854,94 @@ swarm_emit :: proc(s: ^Swarm, event: Progress_Event, peer_label := "", peer_clie
 }
 
 @(private)
+swarm_ingest_pex :: proc(s: ^Swarm, ps: ^Peer_Session, payload: []byte, allocator := context.allocator) {
+	if s == nil || ps == nil || len(payload) == 0 {
+		return
+	}
+	before := len(ps.pex)
+	append_pex_peers(&ps.pex, payload, allocator)
+	if len(ps.pex) > before {
+		swarm_add_peers(s, ps.pex[before:])
+	}
+}
+
+@(private)
+swarm_maybe_send_pex :: proc(s: ^Swarm, ps: ^Peer_Session, allocator := context.allocator) {
+	if s == nil || ps == nil || !ps.got_extended {
+		return
+	}
+	pex_id, ok := extension_id(ps.extended, UT_PEX)
+	if !ok {
+		return
+	}
+	if time.tick_since(ps.pex_tick) < PEX_INTERVAL {
+		return
+	}
+	ps.pex_tick = time.tick_now()
+
+	added: [dynamic]net.Endpoint
+	added.allocator = context.temp_allocator
+	sync.lock(&s.mu)
+	for i in 0 ..< s.slots {
+		if !s.active_on[i] || s.active[i].endpoint == "" {
+			continue
+		}
+		// active labels are "ip:port" strings — parse back if possible via peer_q/live only.
+		// Prefer endpoints still in the pool / known from this peer's view is hard;
+		// publish other live peer endpoints by re-parsing the label.
+		ep, pok := net.parse_endpoint(s.active[i].endpoint)
+		if !pok {
+			continue
+		}
+		skip := false
+		for have in ps.pex_sent {
+			if have == ep {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		append(&added, ep)
+		if len(added) >= PEX_MAX_PEERS {
+			break
+		}
+	}
+	sync.unlock(&s.mu)
+	if len(added) == 0 {
+		return
+	}
+	payload, err := encode_pex_message(pex_id, added[:], nil, allocator)
+	if err.kind != .None {
+		if err.message != "" {
+			delete(err.message, allocator)
+		}
+		return
+	}
+	defer delete(payload, allocator)
+	if werr := stream_write_message(&ps.stream, Message{id = .Extended, payload = payload}, allocator); werr.kind != .None {
+		if werr.message != "" {
+			delete(werr.message, allocator)
+		}
+		return
+	}
+	clear(&ps.pex_sent)
+	for ep in added {
+		append(&ps.pex_sent, ep)
+	}
+}
+
+@(private)
 swarm_worker :: proc(t: ^thread.Thread) {
 	s := cast(^Swarm)t.data
 	slot := t.user_index
 	allocator := s.allocator
+
+	if slot == s.accept_slot {
+		swarm_accept_loop(s, slot, allocator)
+		return
+	}
 
 	for {
 		if swarm_complete(s) || swarm_should_stop(s) {
@@ -662,6 +952,7 @@ swarm_worker :: proc(t: ^thread.Thread) {
 			break
 		}
 		swarm_emit(s, .Peer_Try, label, "")
+		log.infof("swarm: dial %s …", label)
 
 		ps, _, cerr := connect_session(
 			ep,
@@ -671,12 +962,14 @@ swarm_worker :: proc(t: ^thread.Thread) {
 			false,
 			s.local.info_hash,
 			HANDSHAKE_TIMEOUT,
+			true,
 			allocator,
 		)
 		if cerr.kind != .None {
 			sync.lock(&s.mu)
 			s.peers_failed += 1
 			sync.unlock(&s.mu)
+			log.infof("swarm: fail %s: %s", label, error_string(cerr))
 			if cerr.message != "" {
 				delete(cerr.message, allocator)
 			}
@@ -685,26 +978,111 @@ swarm_worker :: proc(t: ^thread.Thread) {
 			continue
 		}
 
+		if len(ps.pex) > 0 {
+			swarm_add_peers(s, ps.pex[:])
+		}
+
 		client_name := ps.extended.client if ps.got_extended else ""
+		via := stream_label(&ps.stream)
 		sync.lock(&s.mu)
 		s.peers_live += 1
 		sync.unlock(&s.mu)
 		swarm_avail_add(s, ps.bitfield)
-		swarm_set_active(s, slot, label, client_name, true)
-		swarm_bind_sock(s, slot, ps.sock)
+		swarm_set_active(s, slot, label, client_name, via, true)
+		swarm_bind_stream(s, slot, &ps.stream)
+		log.infof("swarm: live %s via %s client=%q", label, via, client_name)
 		swarm_emit(s, .Peer_Live, label, client_name)
 
 		_, _ = leech_from_peer(s, &ps, label, slot, allocator)
 
-		swarm_bind_sock(s, slot, 0)
-		swarm_set_active(s, slot, "", "", false)
+		swarm_bind_stream(s, slot, nil)
+		swarm_set_active(s, slot, "", "", "", false)
 		swarm_avail_remove(s, ps.bitfield)
+		sync.lock(&s.mu)
+		if s.peers_live > 0 {
+			s.peers_live -= 1
+		}
+		sync.unlock(&s.mu)
 		peer_session_destroy(&ps, allocator)
 		delete(label, allocator)
 
 		if swarm_complete(s) || swarm_should_stop(s) {
 			break
 		}
+	}
+}
+
+@(private)
+swarm_accept_loop :: proc(s: ^Swarm, slot: int, allocator := context.allocator) {
+	for {
+		if swarm_complete(s) || swarm_should_stop(s) {
+			return
+		}
+		if s.listener == 0 {
+			return
+		}
+		ps, _, aerr := accept_session(
+			s.listener,
+			s.local,
+			s.listen_port,
+			false,
+			{},
+			1 * time.Second,
+			allocator,
+			s.on_stream,
+			s.progress_user,
+			slot,
+		)
+		if aerr.kind != .None {
+			if aerr.message != "" {
+				delete(aerr.message, allocator)
+			}
+			peer_session_destroy(&ps, allocator)
+			continue
+		}
+
+		// Ensure piece-count bitfield if the peer has not sent one yet.
+		if ps.bitfield.count != s.have.count && ps.bitfield.count == 0 {
+			bitfield_destroy(&ps.bitfield, allocator)
+			ps.bitfield = bitfield_make(s.have.count, allocator)
+		}
+
+		label: string
+		if ps.stream.remote.address != nil {
+			label = net.endpoint_to_string(ps.stream.remote, allocator)
+		} else {
+			label = strings.clone("inbound", allocator)
+		}
+		swarm_emit(s, .Peer_Try, label, "")
+
+		if len(ps.pex) > 0 {
+			swarm_add_peers(s, ps.pex[:])
+		}
+
+		client_name := ps.extended.client if ps.got_extended else ""
+		via := stream_label(&ps.stream)
+		sync.lock(&s.mu)
+		s.peers_tried += 1
+		s.peers_live += 1
+		sync.unlock(&s.mu)
+		swarm_avail_add(s, ps.bitfield)
+		swarm_set_active(s, slot, label, client_name, via, true)
+		swarm_bind_stream(s, slot, &ps.stream)
+		log.infof("swarm: live %s via %s client=%q (inbound)", label, via, client_name)
+		swarm_emit(s, .Peer_Live, label, client_name)
+
+		_, _ = leech_from_peer(s, &ps, label, slot, allocator)
+
+		swarm_bind_stream(s, slot, nil)
+		swarm_set_active(s, slot, "", "", "", false)
+		swarm_avail_remove(s, ps.bitfield)
+		sync.lock(&s.mu)
+		if s.peers_live > 0 {
+			s.peers_live -= 1
+		}
+		sync.unlock(&s.mu)
+		peer_session_destroy(&ps, allocator)
+		delete(label, allocator)
 	}
 }
 
@@ -720,7 +1098,7 @@ leech_from_peer :: proc(
 	err: Error,
 ) {
 	if !ps.am_interested {
-		if werr := write_id(ps.sock, .Interested, allocator); werr.kind != .None {
+		if werr := write_id(&ps.stream, .Interested, allocator); werr.kind != .None {
 			return 0, werr
 		}
 		ps.am_interested = true
@@ -735,6 +1113,7 @@ leech_from_peer :: proc(
 		if swarm_complete(s) || swarm_should_stop(s) {
 			return pieces, {}
 		}
+		swarm_maybe_send_pex(s, ps, allocator)
 		index, ok := swarm_claim_piece(s, ps.bitfield)
 		if !ok {
 			return pieces, {}
@@ -773,7 +1152,7 @@ leech_from_peer :: proc(
 		if ferr.kind != .None {
 			return pieces, ferr
 		}
-		_ = write_have(ps.sock, u32(index), allocator)
+		_ = write_have(&ps.stream, u32(index), allocator)
 		pieces += 1
 
 		client_name := ps.extended.client if ps.got_extended else ""
@@ -787,7 +1166,7 @@ wait_unchoke :: proc(ps: ^Peer_Session, s: ^Swarm = nil, allocator := context.al
 		if !ps.peer_choking {
 			return {}
 		}
-		msg, err := read_message(ps.sock, allocator)
+		msg, err := stream_read_message(&ps.stream, allocator)
 		if err.kind != .None {
 			return err
 		}
@@ -802,6 +1181,12 @@ wait_unchoke :: proc(ps: ^Peer_Session, s: ^Swarm = nil, allocator := context.al
 			}
 		case .Bitfield:
 			swarm_peer_replace_bitfield(s, ps, msg.payload, allocator)
+		case .Extended:
+			if ps.got_extended && len(msg.payload) > 0 {
+				if pex_id, ok := extension_id(ps.extended, UT_PEX); ok && msg.payload[0] == pex_id {
+					swarm_ingest_pex(s, ps, msg.payload, allocator)
+				}
+			}
 		}
 		message_destroy(&msg, allocator)
 		if !ps.peer_choking {
@@ -843,7 +1228,7 @@ download_piece :: proc(
 			if next_begin + length > len(buf) {
 				length = len(buf) - next_begin
 			}
-			if werr := write_request(ps.sock, index, u32(next_begin), u32(length), allocator); werr.kind != .None {
+			if werr := write_request(&ps.stream, index, u32(next_begin), u32(length), allocator); werr.kind != .None {
 				return werr
 			}
 			pending += 1
@@ -865,7 +1250,7 @@ download_piece :: proc(
 			continue
 		}
 
-		msg, err := read_message(ps.sock, allocator)
+		msg, err := stream_read_message(&ps.stream, allocator)
 		if err.kind != .None {
 			return err
 		}
@@ -905,7 +1290,15 @@ download_piece :: proc(
 				}
 				swarm_note_recv(s, slot, len(block))
 			}
-		case .Extended, .Interested, .Not_Interested, .Request, .Cancel, .Port:
+		case .Extended:
+			if ps.got_extended && len(msg.payload) > 0 {
+				if pex_id, ok := extension_id(ps.extended, UT_PEX); ok && msg.payload[0] == pex_id {
+					swarm_ingest_pex(s, ps, msg.payload, allocator)
+				} else if msg.payload[0] == EXT_HANDSHAKE_ID {
+					apply_wire_message(ps, msg, allocator)
+				}
+			}
+		case .Interested, .Not_Interested, .Request, .Cancel, .Port:
 		}
 	}
 	return {}
@@ -913,6 +1306,8 @@ download_piece :: proc(
 
 // Download as much as possible from a list of peers in parallel.
 // initial_have is an optional wire-format bitfield of already-complete pieces (resume).
+// listener, when non-zero, enables inbound accepts during the download.
+// offer, when non-nil, is drained for peers discovered by session maintenance.
 download_torrent :: proc(
 	endpoints: []net.Endpoint,
 	local: Handshake,
@@ -922,8 +1317,10 @@ download_torrent :: proc(
 	on_progress: Progress_Proc = nil,
 	progress_user: rawptr = nil,
 	should_stop: Stop_Proc = nil,
-	on_sock: Sock_Proc = nil,
+	on_stream: Stream_Proc = nil,
 	initial_have: []byte = nil,
+	listener: net.TCP_Socket = 0,
+	offer: ^Peer_Offer = nil,
 	allocator := context.allocator,
 ) -> (
 	pieces: int,
@@ -946,7 +1343,14 @@ download_torrent :: proc(
 		}
 	}
 
-	workers := max(1, len(endpoints))
+	outbound := clamp(max(len(endpoints), 1), 1, MAX_SWARM_WORKERS)
+	accept_slot := -1
+	workers := outbound
+	if listener != 0 {
+		accept_slot = outbound
+		workers += 1
+	}
+
 	swarm := Swarm{
 		info              = info,
 		store             = store,
@@ -955,13 +1359,16 @@ download_torrent :: proc(
 		have              = have,
 		claimed           = bitfield_make(total, allocator),
 		availability      = make([]u16, total, allocator),
-		endpoints         = endpoints,
+		peer_q            = make([dynamic]net.Endpoint, 0, max(len(endpoints), 16), allocator),
+		listener          = listener,
+		offer             = offer,
 		pieces_got        = got,
 		on_progress       = on_progress,
 		progress_user     = progress_user,
 		should_stop       = should_stop,
-		on_sock           = on_sock,
+		on_stream         = on_stream,
 		slots             = workers,
+		accept_slot       = accept_slot,
 		active            = make([]Active_Peer, workers, allocator),
 		active_on         = make([]bool, workers, allocator),
 		active_bytes      = make([]i64, workers, allocator),
@@ -970,14 +1377,19 @@ download_torrent :: proc(
 		active_rate       = make([]i64, workers, allocator),
 		allocator         = allocator,
 	}
+	for ep in endpoints {
+		append(&swarm.peer_q, ep)
+	}
 	defer {
 		bitfield_destroy(&swarm.have, allocator)
 		bitfield_destroy(&swarm.claimed, allocator)
 		delete(swarm.availability, allocator)
+		delete(swarm.peer_q)
 		for i in 0 ..< swarm.slots {
 			if swarm.active_on[i] {
 				delete(swarm.active[i].endpoint, allocator)
 				delete(swarm.active[i].client, allocator)
+				delete(swarm.active[i].transport, allocator)
 			}
 		}
 		delete(swarm.active, allocator)

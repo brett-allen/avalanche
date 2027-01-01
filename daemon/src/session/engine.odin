@@ -4,6 +4,8 @@
 */
 package session
 
+import "base:runtime"
+import "core:fmt"
 import "core:log"
 import "core:mem"
 import "core:net"
@@ -11,6 +13,7 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:thread"
+import "core:time"
 import "avalanche:metainfo"
 import "avalanche:peer"
 import "avalanche:storage"
@@ -42,12 +45,14 @@ Torrent_Status :: struct {
 	peers_failed: int,
 	peers_active: int,
 	error:        string,
+	activity:     string, // short live status line (announce/dial progress)
 	output:       string,
 }
 
 Peer_Detail :: struct {
 	endpoint:  string,
 	client:    string,
+	transport: string, // "tcp", "utp", "tcp/E", "utp/E"
 	down_rate: i64,
 }
 
@@ -76,9 +81,9 @@ Torrent :: struct {
 	// Detail snapshot — refreshed from peer progress; served only on demand.
 	detail_files: []metainfo.File_Progress,
 	detail_peers: []Peer_Detail,
-	// Live peer sockets so Stop can unblock reads promptly.
+	// Live peer streams so Stop can unblock reads promptly.
 	sock_mu: sync.Mutex,
-	socks:   map[int]net.TCP_Socket,
+	streams: map[int]^peer.Peer_Stream,
 }
 
 Engine :: struct {
@@ -88,15 +93,22 @@ Engine :: struct {
 	next_id:      Torrent_ID,
 	allocator:    mem.Allocator,
 	download_dir: string, // default output / session index root
+	removals:     [dynamic]^thread.Thread, // background removals, joined by engine_destroy
+	logger:       log.Logger, // inherited by worker threads (HTTP handlers may lack one)
 }
 
 engine_make :: proc(port: u16 = DEFAULT_PORT, enable_dht := true, allocator := context.allocator) -> ^Engine {
 	e := new(Engine, allocator)
 	e.client = client_make(port, enable_dht)
 	e.torrents = make(map[Torrent_ID]^Torrent, allocator)
+	e.removals.allocator = allocator
 	e.next_id = 1
 	e.allocator = allocator
 	e.download_dir = strings.clone("downloads", allocator)
+	e.logger = context.logger
+	if e.logger.procedure == nil {
+		e.logger = log.create_console_logger(.Info)
+	}
 	return e
 }
 
@@ -113,6 +125,11 @@ engine_destroy :: proc(e: ^Engine) {
 		return
 	}
 	engine_stop_all(e)
+	for th in e.removals { // they use the engine and a torrent no longer in the map
+		thread.join(th)
+		thread.destroy(th)
+	}
+	delete(e.removals)
 	engine_wait_all(e)
 	engine_persist_flush(e)
 
@@ -247,6 +264,16 @@ engine_persist_flush :: proc(e: ^Engine) {
 	persist_save_index(e, e.download_dir)
 }
 
+// worker_context is the caller's context for a thread that outlives the call.
+// The caller's temp allocator may be an HTTP connection's arena, which is
+// destroyed when that connection closes, so the thread gets its own.
+@(private)
+worker_context :: proc() -> runtime.Context {
+	ctx := context
+	ctx.temp_allocator = runtime.default_context().temp_allocator
+	return ctx
+}
+
 @(private)
 engine_spawn :: proc(
 	e: ^Engine,
@@ -315,7 +342,7 @@ engine_spawn :: proc(
 
 	th := thread.create(torrent_worker)
 	th.data = t
-	th.init_context = context
+	th.init_context = worker_context()
 	t.thread = th
 	thread.start(th)
 	log.infof("torrent %d queued infohash=%s pieces=%d/%d",
@@ -397,6 +424,7 @@ detail_destroy :: proc(d: ^Torrent_Detail, allocator := context.allocator) {
 	for p in d.peers {
 		delete(p.endpoint, allocator)
 		delete(p.client, allocator)
+		delete(p.transport, allocator)
 	}
 	delete(d.peers, allocator)
 	d^ = {}
@@ -475,6 +503,25 @@ engine_wait_all :: proc(e: ^Engine) {
 }
 
 engine_remove :: proc(e: ^Engine, id: Torrent_ID, forget_persist := true) {
+	engine_remove_ex(e, id, forget_persist, true)
+}
+
+// engine_remove_async takes the torrent out of the engine immediately and joins
+// the worker on a background thread so HTTP handlers are not blocked by dials.
+engine_remove_async :: proc(e: ^Engine, id: Torrent_ID, forget_persist := true) {
+	engine_remove_ex(e, id, forget_persist, false)
+}
+
+@(private)
+Torrent_Cleanup :: struct {
+	t:              ^Torrent,
+	forget_persist: bool,
+	download_dir:   string,
+	engine:         ^Engine,
+}
+
+@(private)
+engine_remove_ex :: proc(e: ^Engine, id: Torrent_ID, forget_persist: bool, wait: bool) {
 	if e == nil {
 		return
 	}
@@ -487,6 +534,54 @@ engine_remove :: proc(e: ^Engine, id: Torrent_ID, forget_persist := true) {
 	if !ok || t == nil {
 		return
 	}
+
+	// Ensure the worker is asked to exit even if the caller skipped engine_stop.
+	sync.lock(&t.mu)
+	t.stop = true
+	if t.status.state != .Complete && t.status.state != .Failed {
+		t.status.state = .Stopped
+	}
+	sync.unlock(&t.mu)
+	torrent_interrupt_peers(t)
+
+	if wait {
+		torrent_cleanup_join(t, forget_persist, e)
+		return
+	}
+
+	ctx := new(Torrent_Cleanup, e.allocator)
+	ctx.t = t
+	ctx.forget_persist = forget_persist
+	ctx.download_dir = strings.clone(e.download_dir, e.allocator)
+	ctx.engine = e
+	th := thread.create(torrent_cleanup_worker)
+	th.data = ctx
+	th.init_context = worker_context()
+	sync.lock(&e.mu)
+	append(&e.removals, th)
+	sync.unlock(&e.mu)
+	thread.start(th)
+}
+
+@(private)
+torrent_cleanup_worker :: proc(th: ^thread.Thread) {
+	ctx := cast(^Torrent_Cleanup)th.data
+	if ctx == nil {
+		return
+	}
+	t := ctx.t
+	e := ctx.engine
+	forget := ctx.forget_persist
+	torrent_cleanup_join(t, forget, e)
+	delete(ctx.download_dir, e.allocator)
+	free(ctx, e.allocator)
+}
+
+@(private)
+torrent_cleanup_join :: proc(t: ^Torrent, forget_persist: bool, e: ^Engine) {
+	if t == nil {
+		return
+	}
 	if t.thread != nil {
 		thread.join(t.thread)
 		thread.destroy(t.thread)
@@ -494,7 +589,9 @@ engine_remove :: proc(e: ^Engine, id: Torrent_ID, forget_persist := true) {
 	}
 	if forget_persist && t.status.infohash != "" {
 		persist_remove_torrent(t.output, t.status.infohash)
-		persist_save_index(e, e.download_dir)
+		if e != nil {
+			persist_save_index(e, e.download_dir)
+		}
 	}
 	torrent_free(t)
 }
@@ -506,6 +603,7 @@ status_destroy :: proc(st: ^Torrent_Status, allocator := context.allocator) {
 	delete(st.name, allocator)
 	delete(st.infohash, allocator)
 	delete(st.error, allocator)
+	delete(st.activity, allocator)
 	delete(st.output, allocator)
 	st^ = {}
 }
@@ -546,6 +644,7 @@ clone_status :: proc(src: Torrent_Status, allocator := context.allocator) -> Tor
 		peers_failed = src.peers_failed,
 		peers_active = src.peers_active,
 		error        = strings.clone(src.error, allocator),
+		activity     = strings.clone(src.activity, allocator),
 		output       = strings.clone(src.output, allocator),
 	}
 }
@@ -576,6 +675,7 @@ clone_peers :: proc(src: []Peer_Detail, allocator := context.allocator) -> []Pee
 		out[i] = Peer_Detail{
 			endpoint  = strings.clone(p.endpoint, allocator),
 			client    = strings.clone(p.client, allocator),
+			transport = strings.clone(p.transport, allocator),
 			down_rate = p.down_rate,
 		}
 	}
@@ -589,6 +689,7 @@ torrent_clear_detail :: proc(t: ^Torrent) {
 	for p in t.detail_peers {
 		delete(p.endpoint, t.engine.allocator)
 		delete(p.client, t.engine.allocator)
+		delete(p.transport, t.engine.allocator)
 	}
 	delete(t.detail_peers, t.engine.allocator)
 	t.detail_peers = nil
@@ -620,9 +721,10 @@ torrent_free :: proc(t: ^Torrent) {
 	delete(t.status.name, alloc)
 	delete(t.status.infohash, alloc)
 	delete(t.status.error, alloc)
+	delete(t.status.activity, alloc)
 	delete(t.status.output, alloc)
 	torrent_clear_detail(t)
-	delete(t.socks)
+	delete(t.streams)
 	free(t, alloc)
 }
 
@@ -632,13 +734,11 @@ torrent_interrupt_peers :: proc(t: ^Torrent) {
 		return
 	}
 	sync.lock(&t.sock_mu)
-	for slot, sock in t.socks {
-		if sock != 0 {
-			_ = net.shutdown(sock, .Both)
-			t.socks[slot] = 0
-		}
+	for slot, stream in t.streams {
+		_ = slot
+		peer.stream_shutdown(stream)
 	}
-	clear(&t.socks)
+	clear(&t.streams)
 	sync.unlock(&t.sock_mu)
 }
 
@@ -649,19 +749,23 @@ torrent_stop_check :: proc(user: rawptr) -> bool {
 }
 
 @(private)
-torrent_on_sock :: proc(user: rawptr, slot: int, sock: net.TCP_Socket) {
+torrent_on_stream :: proc(user: rawptr, slot: int, stream: ^peer.Peer_Stream) {
 	t := cast(^Torrent)user
 	if t == nil || slot < 0 {
 		return
 	}
 	sync.lock(&t.sock_mu)
-	if t.socks == nil {
-		t.socks = make(map[int]net.TCP_Socket, t.engine.allocator)
+	if t.streams == nil {
+		t.streams = make(map[int]^peer.Peer_Stream, t.engine.allocator)
 	}
-	if sock == 0 {
-		delete_key(&t.socks, slot)
+	if stream == nil {
+		delete_key(&t.streams, slot)
 	} else {
-		t.socks[slot] = sock
+		t.streams[slot] = stream
+		// Stop may have swept the streams just before this one was added.
+		if torrent_should_stop(t) {
+			peer.stream_shutdown(stream)
+		}
 	}
 	sync.unlock(&t.sock_mu)
 }
@@ -671,6 +775,29 @@ torrent_should_stop :: proc(t: ^Torrent) -> bool {
 	sync.lock(&t.mu)
 	defer sync.unlock(&t.mu)
 	return t.stop
+}
+
+@(private)
+torrent_set_activity :: proc(t: ^Torrent, msg: string) {
+	if t == nil {
+		return
+	}
+	sync.lock(&t.mu)
+	delete(t.status.activity, t.engine.allocator)
+	t.status.activity = strings.clone(msg, t.engine.allocator) if msg != "" else ""
+	sync.unlock(&t.mu)
+	if msg != "" {
+		log.infof("torrent %d: %s", int(t.id), msg)
+	}
+}
+
+@(private)
+torrent_worker_bind_logger :: proc(e: ^Engine) {
+	if e != nil && e.logger.procedure != nil {
+		context.logger = e.logger
+	} else if context.logger.procedure == nil {
+		context.logger = log.create_console_logger(.Info)
+	}
 }
 
 @(private)
@@ -730,6 +857,7 @@ torrent_progress_cb :: proc(p: peer.Progress, user: rawptr) {
 			peers[i] = Peer_Detail{
 				endpoint  = strings.clone(a.endpoint, alloc),
 				client    = strings.clone(a.client, alloc),
+				transport = strings.clone(a.transport, alloc),
 				down_rate = a.down_rate,
 			}
 		}
@@ -745,10 +873,87 @@ torrent_progress_cb :: proc(p: peer.Progress, user: rawptr) {
 }
 
 @(private)
+Swarm_Maint :: struct {
+	t:     ^Torrent,
+	offer: ^peer.Peer_Offer,
+}
+
+SWARM_MAINT_LOW_PEER :: 60 * time.Second
+SWARM_MAINT_HEALTHY  :: 5 * time.Minute
+
+@(private)
+swarm_maintenance_worker :: proc(th: ^thread.Thread) {
+	ctx := cast(^Swarm_Maint)th.data
+	if ctx == nil || ctx.t == nil || ctx.offer == nil {
+		return
+	}
+	t := ctx.t
+	offer := ctx.offer
+	e := t.engine
+	alloc := e.allocator
+	torrent_worker_bind_logger(e)
+
+	// First reannounce after a short delay so the initial swarm can settle.
+	interval := SWARM_MAINT_LOW_PEER
+	for {
+		if peer.peer_offer_wait_stop(offer, interval) || torrent_should_stop(t) {
+			return
+		}
+
+		sync.lock(&t.mu)
+		live := t.status.peers_live
+		done := t.status.state == .Complete || t.status.state == .Failed || t.status.state == .Stopped
+		sync.unlock(&t.mu)
+		if done {
+			return
+		}
+
+		log.infof("torrent %d: swarm maintenance (live=%d) — reannounce…", int(t.id), live)
+		fresh, _ := collect_swarm(e.client, t.magnet, alloc, .None)
+		eps: [dynamic]net.Endpoint
+		eps.allocator = alloc
+		for p in fresh {
+			append(&eps, p.endpoint)
+		}
+		delete(fresh)
+		if len(eps) > 0 {
+			peer.peer_offer_add(offer, eps[:])
+			log.infof("torrent %d: offered +%d peers from reannounce/DHT", int(t.id), len(eps))
+		}
+		delete(eps)
+
+		interval = SWARM_MAINT_LOW_PEER if live < 4 else SWARM_MAINT_HEALTHY
+	}
+}
+
+@(private)
+meta_status_cb :: proc(tried, connected: int, user: rawptr) {
+	t := cast(^Torrent)user
+	if t == nil {
+		return
+	}
+	sync.lock(&t.mu)
+	t.status.peers_tried = tried
+	t.status.peers_live = connected
+	t.status.peers_active = connected
+	sync.unlock(&t.mu)
+}
+
+@(private)
+swarm_activity_cb :: proc(msg: string, user: rawptr) {
+	t := cast(^Torrent)user
+	if t == nil || msg == "" {
+		return
+	}
+	torrent_set_activity(t, msg)
+}
+
+@(private)
 torrent_worker :: proc(th: ^thread.Thread) {
 	t := cast(^Torrent)th.data
 	e := t.engine
 	alloc := e.allocator
+	torrent_worker_bind_logger(e)
 
 	if torrent_should_stop(t) {
 		torrent_set_state(t, .Stopped)
@@ -769,11 +974,12 @@ torrent_worker :: proc(th: ^thread.Thread) {
 	}
 
 	torrent_set_state(t, .Announcing)
-	log.infof("torrent %d announcing…", int(t.id))
+	n_trackers := len(t.magnet.trackers)
+	torrent_set_activity(t, fmt.tprintf("announcing (%d trackers)…", n_trackers))
 
 	listener, lerr := peer.listen_peers(e.client.listen_port, alloc)
 	if lerr.kind != .None {
-		log.debugf("torrent %d: listen failed: %s", int(t.id), lerr.message)
+		log.warnf("torrent %d: listen failed: %s", int(t.id), lerr.message)
 		if lerr.message != "" {
 			delete(lerr.message, alloc)
 		}
@@ -785,7 +991,7 @@ torrent_worker :: proc(th: ^thread.Thread) {
 		net.close(listener)
 	}
 
-	peers, _ := collect_swarm(e.client, t.magnet, alloc)
+	peers, _ := collect_swarm(e.client, t.magnet, alloc, .Started, swarm_activity_cb, t)
 	defer delete(peers)
 
 	if torrent_should_stop(t) {
@@ -797,16 +1003,19 @@ torrent_worker :: proc(th: ^thread.Thread) {
 	if len(peers) == 0 && listener == 0 {
 		log.errorf("torrent %d: no peers from trackers or DHT", int(t.id))
 		torrent_set_state(t, .Failed, "no peers from trackers or DHT")
+		torrent_set_activity(t, "no peers found")
 		persist_save_torrent(t)
 		return
 	}
+
+	torrent_set_activity(t, "") // dial progress lives in peers_tried / peers_active
 
 	view := Torrent_Session{
 		magnet   = t.magnet,
 		meta     = t.meta,
 		has_meta = t.has_meta,
 	}
-	if merr := ensure_metadata(e.client, &view, peers[:], alloc, listener); merr.kind != .None {
+	if merr := ensure_metadata(e.client, &view, &peers, alloc, listener, meta_status_cb, t); merr.kind != .None {
 		// Clone before free — error_string may alias merr.message.
 		msg := strings.clone(error_string(merr), alloc)
 		if merr.message != "" {
@@ -844,17 +1053,17 @@ torrent_worker :: proc(th: ^thread.Thread) {
 
 	store, serr := storage.open(t.output, t.meta.info, alloc)
 	if serr.kind != .None {
-		msg := storage.error_string(serr)
+		torrent_set_state(t, .Failed, storage.error_string(serr))
 		if serr.message != "" {
 			delete(serr.message, alloc)
 		}
-		torrent_set_state(t, .Failed, msg)
 		persist_save_torrent(t)
 		return
 	}
 	defer storage.close(&store, alloc)
 
 	torrent_set_state(t, .Downloading)
+	torrent_set_activity(t, fmt.tprintf("downloading · %d peers in pool", len(peers)))
 	log.infof("torrent %d: downloading %q (%d/%d pieces)",
 		int(t.id), t.meta.info.name, t.status.pieces_done, metainfo.piece_count(t.meta.info))
 
@@ -864,6 +1073,15 @@ torrent_worker :: proc(th: ^thread.Thread) {
 	for p in peers {
 		append(&endpoints, p.endpoint)
 	}
+
+	offer := peer.peer_offer_make(alloc)
+	defer peer.peer_offer_destroy(&offer)
+
+	maint_ctx := Swarm_Maint{t = t, offer = &offer}
+	maint := thread.create(swarm_maintenance_worker)
+	maint.data = &maint_ctx
+	maint.init_context = context
+	thread.start(maint)
 
 	initial_have := t.have_bits
 	n, derr := peer.download_torrent(
@@ -875,10 +1093,16 @@ torrent_worker :: proc(th: ^thread.Thread) {
 		torrent_progress_cb,
 		t,
 		torrent_stop_check,
-		torrent_on_sock,
+		torrent_on_stream,
 		initial_have,
+		listener,
+		&offer,
 		alloc,
 	)
+
+	peer.peer_offer_stop(&offer)
+	thread.join(maint)
+	thread.destroy(maint)
 
 	sync.lock(&t.mu)
 	t.status.pieces_done = n

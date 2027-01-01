@@ -17,9 +17,9 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "avalanche:metainfo"
+import "avalanche:storage"
 
 PERSIST_VERSION :: 1
-PERSIST_DIR_NAME :: ".avalanche"
 
 Session_Index_JSON :: struct {
 	version:  int                   `json:"version"`,
@@ -44,7 +44,7 @@ Torrent_Meta_JSON :: struct {
 
 persist_root :: proc(output: string, allocator := context.allocator) -> string {
 	root := output if output != "" else "downloads"
-	path, _ := filepath.join({root, PERSIST_DIR_NAME}, allocator)
+	path, _ := filepath.join({root, storage.STATE_DIR_NAME}, allocator)
 	return path
 }
 

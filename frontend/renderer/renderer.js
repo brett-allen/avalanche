@@ -20,7 +20,11 @@ const daemonLabel = daemonStatus.querySelector(".daemon-label");
 const btnDaemonToggle = document.getElementById("btn-daemon-toggle");
 const btnAddMagnet = document.getElementById("btn-add-magnet");
 const btnOpenTorrent = document.getElementById("btn-open-torrent");
+const activityLog = document.getElementById("activity-log");
+const btnActivityClear = document.getElementById("btn-activity-clear");
 const toastEl = document.getElementById("toast");
+
+const ACTIVITY_MAX_CHARS = 48_000;
 
 /** @type {Map<number|string, HTMLElement>} */
 const rows = new Map();
@@ -59,6 +63,14 @@ function formatBytes(n) {
   return `${x.toFixed(x >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+/** Split a torrent file path into directory + basename for readable lists. */
+function splitFilePath(name) {
+  const n = String(name || "file");
+  const i = Math.max(n.lastIndexOf("/"), n.lastIndexOf("\\"));
+  if (i < 0) return { dir: "", base: n };
+  return { dir: n.slice(0, i), base: n.slice(i + 1) || n };
+}
+
 function formatRate(n) {
   const v = Number(n) || 0;
   if (v < 1024) return `${Math.round(v)} B/s`;
@@ -70,6 +82,14 @@ function formatRate(n) {
     i += 1;
   }
   return `${x.toFixed(x >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function peersLine(t) {
+  const active = t.peers_active || 0;
+  const tried = t.peers_tried || 0;
+  if (active > 0) return `${active} peers`;
+  if (tried > 0) return `0 peers · ${tried} tried`;
+  return "0 peers";
 }
 
 function speedLine(down, up) {
@@ -131,6 +151,7 @@ function createRow(t) {
       <div class="bar"><span data-bar></span></div>
       <p class="torrent-sub">
         <span class="state" data-state></span>
+        <span data-activity class="torrent-activity"></span>
         <span data-bytes></span>
         <span data-speed></span>
         <span data-peers></span>
@@ -193,9 +214,23 @@ function updateRow(li, t) {
   if (stateEl.dataset.state !== state) stateEl.dataset.state = state;
   setText(stateEl, state);
 
+  const actEl = li.querySelector("[data-activity]");
+  // Activity is for short live dial/announce progress only — hide noise.
+  const showActivity =
+    !!t.activity &&
+    !/^got \d+ peers/i.test(t.activity) &&
+    !/^announcing \(/i.test(t.activity);
+  if (showActivity) {
+    actEl.classList.remove("hidden");
+    setText(actEl, t.activity);
+  } else {
+    actEl.classList.add("hidden");
+    setText(actEl, "");
+  }
+
   setText(li.querySelector("[data-bytes]"), `${formatBytes(t.bytes_done)} / ${formatBytes(t.bytes_total)}`);
   setText(li.querySelector("[data-speed]"), speedLine(t.down_rate, t.up_rate));
-  setText(li.querySelector("[data-peers]"), `${t.peers_active || 0} peers`);
+  setText(li.querySelector("[data-peers]"), peersLine(t));
 
   const errEl = li.querySelector("[data-error]");
   if (t.error) {
@@ -345,7 +380,28 @@ async function refreshDetails() {
     renderDetailList(detailFiles, detailFilesEmpty, detail.files, {
       key: (f) => f.name,
       update: (li, f) => {
-        setText(li.querySelector(".detail-item-title"), f.name || "file");
+        const { dir, base } = splitFilePath(f.name);
+        const titleEl = li.querySelector(".detail-item-title");
+        setText(titleEl, base || "file");
+        titleEl.title = f.name || base || "";
+        titleEl.classList.toggle("is-file", true);
+
+        let pathEl = li.querySelector("[data-path]");
+        if (dir) {
+          if (!pathEl) {
+            pathEl = document.createElement("p");
+            pathEl.className = "detail-item-path";
+            pathEl.dataset.path = "";
+            titleEl.after(pathEl);
+          }
+          setText(pathEl, dir);
+          pathEl.title = f.name || dir;
+          pathEl.classList.remove("hidden");
+        } else if (pathEl) {
+          pathEl.classList.add("hidden");
+          setText(pathEl, "");
+        }
+
         const pct = f.total > 0 ? Math.min(100, (100 * f.done) / f.total) : 0;
         const bar = li.querySelector("[data-bar]");
         const width = `${pct.toFixed(1)}%`;
@@ -355,17 +411,32 @@ async function refreshDetails() {
       },
     });
 
-    renderDetailList(detailPeers, detailPeersEmpty, detail.peers, {
+    const peers = detail.peers;
+    renderDetailList(detailPeers, detailPeersEmpty, peers, {
       key: (p) => p.endpoint,
       update: (li, p) => {
-        const title = p.client ? `${p.endpoint} · ${p.client}` : p.endpoint || "peer";
+        const via = (p.transport || "tcp").toUpperCase();
+        const title = p.endpoint || "peer";
         setText(li.querySelector(".detail-item-title"), title);
         const barWrap = li.querySelector(".bar");
         if (barWrap) barWrap.classList.add("hidden");
-        setText(li.querySelector("[data-left]"), p.client || "peer");
+        const client = p.client || "unknown";
+        setText(li.querySelector("[data-left]"), `${via} · ${client}`);
         setText(li.querySelector("[data-right]"), `▼ ${formatRate(p.down_rate)}`);
       },
     });
+    if (!Array.isArray(peers) || peers.length === 0) {
+      const t = torrentById.get(selectedId);
+      const tried = (t && t.peers_tried) || 0;
+      const state = (t && t.state) || "";
+      if (state === "announcing" && tried > 0) {
+        setText(detailPeersEmpty, `Dialing swarm… ${tried} tried, none connected yet.`);
+      } else if (state === "announcing") {
+        setText(detailPeersEmpty, "Waiting for tracker / DHT peers…");
+      } else {
+        setText(detailPeersEmpty, "No connected peers.");
+      }
+    }
   } catch (err) {
     setText(detailSpeed, "details unavailable");
     if (!detailPanel.dataset.errToast) {
@@ -459,6 +530,28 @@ btnOpenTorrent.addEventListener("click", async () => {
   } catch (err) {
     toast(err.message || String(err));
   }
+});
+
+function appendActivity(chunk) {
+  if (!activityLog || !chunk) return;
+  const text = String(chunk);
+  const atBottom =
+    activityLog.scrollHeight - activityLog.scrollTop - activityLog.clientHeight < 40;
+  activityLog.textContent += text;
+  if (activityLog.textContent.length > ACTIVITY_MAX_CHARS) {
+    activityLog.textContent = activityLog.textContent.slice(-ACTIVITY_MAX_CHARS);
+  }
+  if (atBottom) activityLog.scrollTop = activityLog.scrollHeight;
+}
+
+if (btnActivityClear) {
+  btnActivityClear.addEventListener("click", () => {
+    if (activityLog) activityLog.textContent = "";
+  });
+}
+
+window.avalanche.onDaemonLog((line) => {
+  appendActivity(line);
 });
 
 window.avalanche.onDaemonExit(() => {

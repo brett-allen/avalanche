@@ -55,6 +55,7 @@ accept_tcp_timeout :: proc(
 }
 
 // accept_session accepts one inbound peer and optionally fetches ut_metadata.
+// `timeout` limits the wait for a connection; see accept_stream for the handshake.
 accept_session :: proc(
 	listener: net.TCP_Socket,
 	local: Handshake,
@@ -63,29 +64,38 @@ accept_session :: proc(
 	want_hash: [20]u8 = {},
 	timeout: time.Duration = HANDSHAKE_TIMEOUT,
 	allocator := context.allocator,
+	on_stream: Stream_Proc = nil,
+	user: rawptr = nil,
+	slot: int = 0,
 ) -> (
 	ps: Peer_Session,
 	metadata: []byte,
 	err: Error,
 ) {
-	if listener == 0 {
+	if listener == 0 && !utp_available() {
 		return {}, nil, peer_fail(.Invalid, "nil listen socket", allocator)
 	}
 
-	client, aerr := accept_tcp_timeout(listener, timeout, allocator)
+	stream, aerr := accept_stream(listener, timeout, local.info_hash, true, allocator)
 	if aerr.kind != .None {
 		return {}, nil, aerr
 	}
-	ps.sock = client
+	ps.stream = stream
 	ps.peer_choking = true
 	ps.pex.allocator = allocator
-
-	_ = net.set_option(client, .Receive_Timeout, timeout)
-	_ = net.set_option(client, .Send_Timeout, timeout)
+	ps.pex_sent.allocator = allocator
+	ps.pex_tick = time.tick_now()
+	// accept_stream cannot report the source endpoint, but everything
+	// downstream (labels, PEX) needs one.
+	if ps.stream.remote.address == nil && ps.stream.transport == .TCP {
+		if remote, rerr := net.peer_endpoint(ps.stream.tcp); rerr == nil {
+			ps.stream.remote = remote
+		}
+	}
 
 	// Inbound: read their handshake first, then send ours.
 	in_buf: [HANDSHAKE_SIZE]byte
-	if rerr := read_all(client, in_buf[:], allocator); rerr.kind != .None {
+	if rerr := stream_read_all(&ps.stream, in_buf[:], allocator); rerr.kind != .None {
 		peer_session_destroy(&ps, allocator)
 		return {}, nil, rerr
 	}
@@ -105,22 +115,26 @@ accept_session :: proc(
 		return {}, nil, eerr
 	}
 	defer delete(out, allocator)
-	if werr := write_all(client, out, allocator); werr.kind != .None {
+	if werr := stream_write_all(&ps.stream, out, allocator); werr.kind != .None {
 		peer_session_destroy(&ps, allocator)
 		return {}, nil, werr
 	}
 
 	ps.bitfield = bitfield_make(0, allocator)
-	_ = net.set_option(client, .Receive_Timeout, DOWNLOAD_TIMEOUT)
-	_ = net.set_option(client, .Send_Timeout, DOWNLOAD_TIMEOUT)
+	ps.stream.deadline = {}
+	stream_set_timeout(&ps.stream, DOWNLOAD_TIMEOUT, DOWNLOAD_TIMEOUT)
 
 	if has_extension(local) && has_extension(ps.remote) {
-		if xerr := send_extended_handshake(client, listen_port, allocator); xerr.kind != .None {
+		if xerr := send_extended_handshake(&ps.stream, listen_port, allocator); xerr.kind != .None {
 			peer_session_destroy(&ps, allocator)
 			return {}, nil, xerr
 		}
 	}
 
+	// These reads may wait DOWNLOAD_TIMEOUT each, so Stop has to reach the stream.
+	if on_stream != nil {
+		on_stream(user, slot, &ps.stream)
+	}
 	for _ in 0 ..< MAX_SKIP_MESSAGES {
 		if want_metadata && ps.got_extended {
 			break
@@ -128,7 +142,7 @@ accept_session :: proc(
 		if !has_extension(ps.remote) {
 			break
 		}
-		msg, merr := read_message(client, allocator)
+		msg, merr := stream_read_message(&ps.stream, allocator)
 		if merr.kind != .None {
 			if merr.message != "" {
 				delete(merr.message, allocator)
@@ -138,12 +152,15 @@ accept_session :: proc(
 		apply_wire_message(&ps, msg, allocator)
 		message_destroy(&msg, allocator)
 	}
+	if on_stream != nil {
+		on_stream(user, slot, nil)
+	}
 
 	if want_metadata && ps.got_extended {
 		size := ps.extended.metadata_size
 		_, has_ut := extension_id(ps.extended, UT_METADATA)
 		if has_ut && size > 0 {
-			raw, ok, merr := fetch_metadata(client, ps.extended, want_hash, allocator)
+			raw, ok, merr := fetch_metadata(&ps.stream, ps.extended, want_hash, allocator)
 			if ok {
 				metadata = raw
 			} else if merr.kind != .None {
@@ -152,9 +169,9 @@ accept_session :: proc(
 				}
 			}
 		} else if has_ut {
-			_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
-			harvest_pex_into(client, &ps, allocator)
-			_ = net.set_option(client, .Receive_Timeout, DOWNLOAD_TIMEOUT)
+			stream_set_timeout(&ps.stream, 5 * time.Second, DOWNLOAD_TIMEOUT)
+			harvest_pex_into(&ps, allocator)
+			stream_set_timeout(&ps.stream, DOWNLOAD_TIMEOUT, DOWNLOAD_TIMEOUT)
 		}
 	}
 	return ps, metadata, {}

@@ -1,5 +1,7 @@
 package tracker
 
+import "core:strings"
+
 Error_Kind :: enum {
 	None,
 	Not_Implemented,
@@ -9,10 +11,16 @@ Error_Kind :: enum {
 	Invalid_Response,
 }
 
+// A non-empty message is always heap-allocated and owned by the caller.
 Error :: struct {
 	kind:    Error_Kind,
 	status:  int,
 	message: string,
+}
+
+@(private)
+tracker_fail :: proc(kind: Error_Kind, msg: string, allocator := context.allocator) -> Error {
+	return Error{kind = kind, message = strings.clone(msg, allocator)}
 }
 
 error_string :: proc(err: Error) -> string {

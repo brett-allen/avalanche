@@ -22,6 +22,9 @@ Error :: struct {
 	message: string,
 }
 
+// STATE_DIR_NAME holds the daemon's resume state inside each download folder.
+STATE_DIR_NAME :: ".avalanche"
+
 File_Map :: struct {
 	path:   string,
 	offset: i64, // torrent-global start offset
@@ -62,6 +65,10 @@ open :: proc(root: string, info: metainfo.Info, allocator := context.allocator) 
 	}
 	if metainfo.piece_count(info) == 0 || metainfo.total_length(info) <= 0 {
 		return {}, storage_fail(.Invalid, "torrent info has no pieces", allocator)
+	}
+
+	if strings.equal_fold(info.name, STATE_DIR_NAME) {
+		return {}, storage_fail(.Invalid, "torrent name is reserved for resume state", allocator)
 	}
 
 	store.root = strings.clone(root, allocator)
@@ -109,14 +116,18 @@ open :: proc(root: string, info: metainfo.Info, allocator := context.allocator) 
 		}
 		f, ferr := os.open(fm.path, {.Read, .Write, .Create}, os.Permissions_Default_File)
 		if ferr != nil {
-			close(&store)
+			close(&store, allocator)
 			return {}, storage_fail(.Open_Failed, "could not open torrent file", allocator)
 		}
 		fm.handle = f
-		if fm.length > 0 {
-			_, _ = os.seek(f, fm.length - 1, .Start)
-			one: [1]byte
-			_, _ = os.write(f, one[:])
+		// Only ever grow the file: it may hold pieces from an earlier run.
+		size, size_err := os.file_size(f)
+		if size_err == nil && size < fm.length {
+			size_err = os.truncate(f, fm.length)
+		}
+		if size_err != nil {
+			close(&store, allocator)
+			return {}, storage_fail(.IO, "could not set torrent file size", allocator)
 		}
 	}
 	return store, {}
@@ -139,7 +150,7 @@ close :: proc(store: ^Store, allocator := context.allocator) {
 
 read_piece :: proc(store: ^Store, index: int, buf: []byte) -> (n: int, err: Error) {
 	if store == nil {
-		return 0, Error{kind = .Invalid, message = "nil store"}
+		return 0, storage_fail(.Invalid, "nil store", context.allocator)
 	}
 	want := int(metainfo.piece_length_at(store.info, index))
 	if want <= 0 || len(buf) < want {

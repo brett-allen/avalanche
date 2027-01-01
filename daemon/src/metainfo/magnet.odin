@@ -169,8 +169,8 @@ parse_exact_topic :: proc(xt: string) -> (hash: Info_Hash, ok: bool) {
 @(private)
 parse_info_hash :: proc(s: string) -> (hash: Info_Hash, ok: bool) {
 	if len(s) == 40 {
-		decoded, hex_ok := hex.decode(transmute([]byte)s, context.temp_allocator)
-		if !hex_ok || len(decoded) != 20 {
+		decoded, herr := hex.decode(transmute([]byte)s, context.temp_allocator)
+		if herr != nil || len(decoded) != 20 {
 			return {}, false
 		}
 		copy(hash[:], decoded)
@@ -178,7 +178,7 @@ parse_info_hash :: proc(s: string) -> (hash: Info_Hash, ok: bool) {
 	}
 	if len(s) == 32 {
 		decoded, berr := base32.decode(strings.to_upper(s, context.temp_allocator))
-		if berr != .None || len(decoded) != 20 {
+		if berr != nil || len(decoded) != 20 {
 			return {}, false
 		}
 		copy(hash[:], decoded)

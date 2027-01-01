@@ -235,6 +235,6 @@ get_peers :: proc(
 		delete(h.token, allocator)
 	}
 	delete(tokens, allocator)
-	log.debugf("dht: announced to %d nodes, peers=%d", announced, len(found))
+	log.infof("dht: announce_peer → %d nodes (peers found=%d)", announced, len(found))
 	return found, {}
 }

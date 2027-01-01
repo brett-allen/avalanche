@@ -3,9 +3,13 @@ package bencode
 import "core:mem"
 import "core:strings"
 
+// Values nest by recursion, so untrusted input must not choose the stack depth.
+MAX_DEPTH :: 100
+
 Parser :: struct {
 	data:      []byte,
 	off:       int,
+	depth:     int,
 	allocator: mem.Allocator,
 }
 
@@ -37,6 +41,11 @@ parse_value :: proc(p: ^Parser) -> (value: Value, err: Error) {
 	if !ok {
 		return nil, eof_error(p)
 	}
+	if p.depth >= MAX_DEPTH {
+		return nil, invalid(p, "nested too deeply")
+	}
+	p.depth += 1
+	defer p.depth -= 1
 	switch b {
 	case 'i':
 		return parse_int(p)
@@ -60,6 +69,11 @@ skip_value :: proc(p: ^Parser) -> (err: Error) {
 	if !ok {
 		return eof_error(p)
 	}
+	if p.depth >= MAX_DEPTH {
+		return invalid(p, "nested too deeply")
+	}
+	p.depth += 1
+	defer p.depth -= 1
 	switch b {
 	case 'i':
 		_, err = parse_int(p)
@@ -262,7 +276,11 @@ parse_string_view :: proc(p: ^Parser) -> (s: string, err: Error) {
 			}
 			break
 		}
-		n = n * 10 + int(c - '0')
+		digit := int(c - '0')
+		if n > (max(int) - digit) / 10 {
+			return "", Error{kind = .Overflow, offset = p.off}
+		}
+		n = n * 10 + digit
 		digits += 1
 		p.off += 1
 	}
@@ -272,7 +290,7 @@ parse_string_view :: proc(p: ^Parser) -> (s: string, err: Error) {
 	}
 	p.off += 1
 
-	if p.off + n > len(p.data) {
+	if n > len(p.data) - p.off {
 		return "", eof_error(p)
 	}
 	s = string(p.data[p.off:p.off + n])

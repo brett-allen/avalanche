@@ -50,11 +50,17 @@ exchange_peer :: proc(
 	ex: Exchange,
 	err: Error,
 ) {
-	sock, cerr := dial_tcp_timeout(endpoint, timeout, allocator)
+	stream, cerr := dial_stream(
+		endpoint,
+		// Prefer µTP with short timeout then TCP. Outbound MSE disabled until
+		// initiator can fast-fail on plaintext peers (see dial_stream).
+		Dial_Options{prefer_utp = true, prefer_mse = false, info_hash = local.info_hash, timeout = timeout},
+		allocator,
+	)
 	if cerr.kind != .None {
 		return {}, cerr
 	}
-	defer net.close(sock)
+	defer stream_close(&stream)
 
 	out, eerr := encode_handshake(local, allocator)
 	if eerr.kind != .None {
@@ -62,12 +68,12 @@ exchange_peer :: proc(
 	}
 	defer delete(out, allocator)
 
-	if werr := write_all(sock, out, allocator); werr.kind != .None {
+	if werr := stream_write_all(&stream, out, allocator); werr.kind != .None {
 		return {}, werr
 	}
 
 	in_buf: [HANDSHAKE_SIZE]byte
-	if rerr := read_all(sock, in_buf[:], allocator); rerr.kind != .None {
+	if rerr := stream_read_all(&stream, in_buf[:], allocator); rerr.kind != .None {
 		return {}, rerr
 	}
 
@@ -80,7 +86,7 @@ exchange_peer :: proc(
 	}
 
 	if has_extension(local) && has_extension(ex.remote) {
-		ext, got, xerr := exchange_extended(sock, listen_port, allocator)
+		ext, got, xerr := exchange_extended(&stream, listen_port, allocator)
 		if xerr.kind != .None {
 			if xerr.message != "" {
 				delete(xerr.message, allocator)
@@ -90,7 +96,7 @@ exchange_peer :: proc(
 			ex.extended = ext
 			ex.got_extended = got
 			if got {
-				raw, mok, merr := fetch_metadata(sock, ext, local.info_hash, allocator)
+				raw, mok, merr := fetch_metadata(&stream, ext, local.info_hash, allocator)
 				if mok {
 					ex.metadata = raw
 					ex.got_metadata = true
@@ -105,7 +111,7 @@ exchange_peer :: proc(
 
 @(private)
 exchange_extended :: proc(
-	sock: net.TCP_Socket,
+	stream: ^Peer_Stream,
 	listen_port: u16,
 	allocator := context.allocator,
 ) -> (
@@ -119,12 +125,12 @@ exchange_extended :: proc(
 	}
 	defer delete(payload, allocator)
 
-	if werr := write_message(sock, Message{id = .Extended, payload = payload}, allocator); werr.kind != .None {
+	if werr := stream_write_message(stream, Message{id = .Extended, payload = payload}, allocator); werr.kind != .None {
 		return {}, false, werr
 	}
 
 	for _ in 0 ..< MAX_SKIP_MESSAGES {
-		msg, merr := read_message(sock, allocator)
+		msg, merr := stream_read_message(stream, allocator)
 		if merr.kind != .None {
 			return {}, false, merr
 		}
@@ -216,7 +222,8 @@ read_all :: proc(sock: net.TCP_Socket, data: []byte, allocator := context.alloca
 	got := 0
 	for got < len(data) {
 		n, err := net.recv_tcp(sock, data[got:])
-		if err == .Timeout {
+		// An expired Receive_Timeout is reported as .Would_Block on POSIX.
+		if err == .Timeout || err == .Would_Block {
 			return peer_fail(.Timeout, "handshake timed out", allocator)
 		}
 		if err != nil {
