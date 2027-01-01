@@ -6,7 +6,7 @@ Electron UI for the Avalanche daemon HTTP API.
 
 ```sh
 # from repo root — build the daemon first
-cd ../daemon && ./build.sh
+cd ../daemon && make
 
 cd ../frontend
 npm install

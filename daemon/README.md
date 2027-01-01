@@ -9,12 +9,14 @@ HTTP(S) trackers and webseeds go through `vendor:curl`. The peer wire sits on `c
 Requires [Odin](https://odin-lang.org/) and system libcurl.
 
 ```sh
-./build.sh
+make
 ./avalanched version
 ```
 
 ```sh
-./build.sh test
+make test        # everything
+make test-peer   # one package
+make ODINFLAGS=-debug
 ```
 
 ## Run

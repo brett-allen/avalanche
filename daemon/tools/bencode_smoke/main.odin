@@ -275,7 +275,7 @@ main :: proc() {
 	assert(storage.error_string(storage.Error{kind = .Open_Failed}) != "")
 
 	{
-		eng := session.engine_make()
+		eng := session.engine_make(enable_dht = false) // stay off the network: the torrents must fail by themselves
 		defer session.engine_destroy(eng)
 		session.engine_set_download_dir(eng, "build/engine_test") // not the real downloads folder
 		id1, e1 := session.engine_add_magnet(

@@ -11,7 +11,7 @@ BitTorrent client split into two sub-projects:
 
 ```sh
 # Terminal 1 — engine
-cd daemon && ./build.sh && ./avalanched --api-port 8080
+cd daemon && make && ./avalanched --api-port 8080
 
 # Terminal 2 — UI
 cd frontend && npm install && npm start
